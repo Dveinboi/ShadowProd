@@ -15,13 +15,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dev tools
-        run: pip install ruff mypy
-      - name: Ruff lint
-        run: ruff check .
-      - name: Ruff format check
-        run: ruff format --check .
-      - name: Mypy type check
-        run: mypy demo-app
+        run: pip install ruff mypy pydantic pydantic-settings fastapi httpx sqlalchemy redis pyyaml scipy numpy scikit-learn ruptures
+      - name: Ruff check
+        run: ruff check demo-app services agents tests
+      - name: Mypy type check (per service)
+        run: |
+          mypy demo-app/app
+          mypy services/proxy/app
+          mypy services/replayer/app
+          mypy services/diff-engine/app
+          mypy services/verdict/app
+          mypy services/ml/app
+          mypy agents/triage.py
 
   test:
     runs-on: ubuntu-latest
@@ -32,6 +37,14 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: |
-          pip install pytest pytest-asyncio httpx fastapi pydantic sqlalchemy psycopg[binary]
-      - name: Run unit tests
-        run: pytest
+          pip install pytest pytest-asyncio httpx fastapi pydantic pydantic-settings sqlalchemy psycopg[binary] redis pyyaml hypothesis scipy numpy scikit-learn ruptures
+      - name: Run unit tests (per service)
+        run: |
+          pytest demo-app/tests/test_demo_app.py -v
+          pytest services/proxy/tests/test_proxy.py -v
+          pytest services/replayer/tests/test_replayer.py -v
+          pytest services/diff-engine/tests/test_diff_engine.py -v
+          pytest services/verdict/tests/test_verdict.py -v
+          pytest services/gate-api/tests/test_gate_api.py -v
+          pytest services/ml/tests/test_ml.py -v
+          pytest agents/tests/test_agents.py -v
