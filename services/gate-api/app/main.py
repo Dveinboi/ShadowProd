@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 # Reuse Result Store models from verdict service
-from services.verdict.app.models import Base, ManualOverride, Release, VerdictRecord
+from services.verdict.app.models import ManualOverride, Release, VerdictRecord
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql+psycopg://shadow:shadow_results_password@localhost:5434/shadow_results"

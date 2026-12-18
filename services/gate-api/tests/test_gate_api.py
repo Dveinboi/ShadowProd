@@ -16,6 +16,7 @@ def test_gate_api_lifecycle(tmp_path) -> None:
     os.environ["DATABASE_URL"] = f"sqlite:///{db_file}"
 
     from app import main as gate_main
+
     from services.verdict.app.models import Base
 
     Base.metadata.create_all(bind=gate_main._engine)
