@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "mirror-proxy"
+    static_configs:
+      - targets: ["proxy:8000"]
+    metrics_path: "/proxy-stats"
+
+  - job_name: "gate-api"
+    static_configs:
+      - targets: ["gate-api:8000"]

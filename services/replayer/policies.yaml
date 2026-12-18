@@ -1,0 +1,18 @@
+routes:
+  - match:
+      method: GET
+      path: "/api/products*"
+    policy: replay
+  - match:
+      method: GET
+      path: "/api/orders/*"
+    policy: replay
+  - match:
+      method: POST
+      path: "/api/orders"
+    policy: replay_isolated
+  - match:
+      method: POST
+      path: "/api/payments*"
+    policy: skip
+default_policy: skip

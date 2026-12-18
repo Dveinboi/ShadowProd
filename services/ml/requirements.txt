@@ -1,0 +1,4 @@
+scikit-learn==1.6.1
+ruptures==1.1.9
+numpy==2.2.1
+pydantic==2.10.3
