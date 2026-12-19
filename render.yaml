@@ -44,7 +44,7 @@ services:
       - key: SAMPLE_RATE
         value: "1.0"
 
-  - type: worker
+  - type: web
     name: shadowprod-replayer
     runtime: docker
     dockerfilePath: ./services/replayer/Dockerfile
