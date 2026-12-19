@@ -22,6 +22,7 @@ class DiffClusterInput(BaseModel):
     signature: str
     route: str
     normalized_path: str
+    kind: str = "changed"
     diff_class: str
     severity: str
     affected_count: int
@@ -73,13 +74,31 @@ class GeminiLLMBackend:
         self._model = model
 
     def triage(self, cluster: DiffClusterInput) -> TriageResult:
+        kind_note = ""
+        if cluster.kind == "removed":
+            kind_note = (
+                "IMPORTANT: diff kind is 'removed', meaning the JSON key was completely OMITTED "
+                "from shadow v2's response (do NOT say shadow returned null).\n"
+            )
+        elif cluster.kind == "added":
+            kind_note = (
+                "IMPORTANT: diff kind is 'added', meaning shadow v2 introduced a new JSON key "
+                "that was absent in prod v1 (do NOT say prod returned null).\n"
+            )
+        elif cluster.kind == "status_changed":
+            kind_note = "IMPORTANT: diff kind is 'status_changed' (HTTP status code regression).\n"
+        elif cluster.kind == "type_changed":
+            kind_note = "IMPORTANT: diff kind is 'type_changed' (JSON value type changed).\n"
+
         prompt = (
             "You are a senior SRE triaging a shadow-production diff cluster. "
             "Respond ONLY with valid JSON matching keys: explanation, likely_cause, suggested_severity. "
             "Keep explanation to 1-2 concise sentences and likely_cause to 1 concrete sentence.\n"
+            f"{kind_note}"
             f"Route: {cluster.route}\n"
             f"Path: {cluster.normalized_path}\n"
-            f"Class: {cluster.diff_class} (severity={cluster.severity}, affected={cluster.affected_count})\n"
+            f"Kind: {cluster.kind} | Class: {cluster.diff_class} "
+            f"(severity={cluster.severity}, affected={cluster.affected_count})\n"
             f"Prod sample: {cluster.sample_prod}\n"
             f"Shadow sample: {cluster.sample_shadow}\n"
         )

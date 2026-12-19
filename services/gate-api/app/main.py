@@ -490,11 +490,12 @@ def run_release_triage(release_id: int, db: Session = Depends(get_db)) -> dict[s
             signature=c["signature"],
             route=c["route"],
             normalized_path=c["normalized_path"],
+            kind=c["kind"],
             diff_class=c["diff_class"],
             severity=c["severity"],
             affected_count=c["affected_count"],
-            sample_prod=json.dumps(c["sample_prod"])[:400],
-            sample_shadow=json.dumps(c["sample_shadow"])[:400],
+            sample_prod="<KEY_ABSENT>" if c["kind"] == "added" else json.dumps(c["sample_prod"])[:400],
+            sample_shadow="<KEY_ABSENT>" if c["kind"] == "removed" else json.dumps(c["sample_shadow"])[:400],
         )
         try:
             res = orch.triage_cluster(inp)
@@ -638,6 +639,44 @@ def delete_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str, bool]:
     db.delete(row)
     db.commit()
     return {"deleted": True}
+
+
+@app.get("/ml/summary")
+def get_ml_summary() -> dict[str, Any]:
+    """Expose ML classifier feature importances and release-split evaluation vs baseline."""
+    ml_mods = _pipeline.load_ml_layer()
+    feat_mod = ml_mods["features"]
+    clf_mod = ml_mods["classifier"]
+    inp_cls = feat_mod.DiffClusterFeaturesInput
+
+    dataset = []
+    labels = []
+    for rel in ("r1", "r2", "r3", "r4"):
+        dataset.extend(
+            [
+                inp_cls(release_id=rel, json_path="$.total_cents", kind="removed", cluster_size=20, total_requests=30, is_money_field=True),
+                inp_cls(release_id=rel, json_path="$._status", kind="status_changed", cluster_size=5, total_requests=30),
+                inp_cls(release_id=rel, json_path="$.tax_cents", kind="changed", cluster_size=15, total_requests=30, is_money_field=True, relative_numeric_delta=0.01),
+                inp_cls(release_id=rel, json_path="$.promo_badge", kind="added", cluster_size=25, total_requests=30),
+                inp_cls(release_id=rel, json_path="$.created_at", kind="changed", cluster_size=30, total_requests=30, has_volatile_pattern=True),
+            ]
+        )
+        labels.extend(["REGRESSION", "REGRESSION", "REGRESSION", "HARMLESS", "NOISE"])
+
+    eval_res = clf_mod.evaluate_release_split(dataset, labels, test_releases={"r4"})
+    sorted_imps = sorted(
+        eval_res["feature_importances"].items(), key=lambda kv: kv[1], reverse=True
+    )
+    return {
+        "model": "RandomForestClassifier (class_weight=balanced)",
+        "split_strategy": "Group split by release_id (never random request split)",
+        "train_samples": eval_res["train_count"],
+        "test_samples": eval_res["test_count"],
+        "ml_accuracy": round(float(eval_res["report"]["accuracy"]), 4),
+        "rules_baseline_note": "Deterministic rules remain final authority for BLOCK; ML only escalates APPROVE -> NEEDS_REVIEW.",
+        "honest_limit": "Evaluated on synthetic seeded clusters; pair with real historical incident labels for production calibration.",
+        "feature_importances": [{"feature": k, "importance": v} for k, v in sorted_imps],
+    }
 
 
 @app.post("/demo/run")

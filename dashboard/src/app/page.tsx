@@ -8,7 +8,7 @@ const PROXY_URL =
   process.env.NEXT_PUBLIC_PROXY_URL || "https://shadowprod-proxy.onrender.com";
 
 type Decision = "APPROVE" | "BLOCK" | "NEEDS_REVIEW" | "RUNNING";
-type Tab = "overview" | "diffs" | "latency" | "rules" | "report";
+type Tab = "overview" | "diffs" | "requests" | "latency" | "rules" | "report";
 
 interface HealthInfo {
   status: string;
@@ -112,6 +112,31 @@ interface TriageResponse {
   errors: string[];
 }
 
+interface ComparisonRow {
+  id: number;
+  request_id: string;
+  route: string;
+  method: string;
+  prod_status: number;
+  shadow_status: number | null;
+  prod_latency_ms: number;
+  shadow_latency_ms: number | null;
+  identical: boolean;
+  diff_class: string | null;
+  severity: string | null;
+}
+
+interface MlSummary {
+  model: string;
+  split_strategy: string;
+  train_samples: number;
+  test_samples: number;
+  ml_accuracy: number;
+  rules_baseline_note: string;
+  honest_limit: string;
+  feature_importances: { feature: string; importance: number }[];
+}
+
 interface RuleItem {
   id: number;
   route_pattern: string;
@@ -157,6 +182,8 @@ export default function DashboardPage() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [verdict, setVerdict] = useState<VerdictDetail | null>(null);
   const [clusters, setClusters] = useState<DiffCluster[]>([]);
+  const [comparisons, setComparisons] = useState<ComparisonRow[]>([]);
+  const [mlSummary, setMlSummary] = useState<MlSummary | null>(null);
   const [triage, setTriage] = useState<TriageResponse | null>(null);
   const [rules, setRules] = useState<RuleItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -189,14 +216,18 @@ export default function DashboardPage() {
   const [copied, setCopied] = useState(false);
 
   const loadReleaseDetails = useCallback(async (id: number) => {
-    const [vRes, dRes] = await Promise.all([
+    const [vRes, dRes, cRes] = await Promise.all([
       fetch(`${GATE_API}/releases/${id}/verdict`),
       fetch(`${GATE_API}/releases/${id}/diffs`),
+      fetch(`${GATE_API}/releases/${id}/comparisons`),
     ]);
     if (vRes.ok) setVerdict((await vRes.json()) as VerdictDetail);
     if (dRes.ok) {
       const data = (await dRes.json()) as { clusters: DiffCluster[] };
       setClusters(data.clusters || []);
+    }
+    if (cRes.ok) {
+      setComparisons((await cRes.json()) as ComparisonRow[]);
     }
   }, []);
 
@@ -204,13 +235,15 @@ export default function DashboardPage() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [hRes, rRes, ruRes] = await Promise.all([
+      const [hRes, rRes, ruRes, mlRes] = await Promise.all([
         fetch(`${GATE_API}/health`),
         fetch(`${GATE_API}/releases`),
         fetch(`${GATE_API}/rules`),
+        fetch(`${GATE_API}/ml/summary`),
       ]);
       if (hRes.ok) setHealth((await hRes.json()) as HealthInfo);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+      if (mlRes.ok) setMlSummary((await mlRes.json()) as MlSummary);
       if (rRes.ok) {
         const list = (await rRes.json()) as ReleaseSummary[];
         setReleases(list);
@@ -643,7 +676,8 @@ export default function DashboardPage() {
               [
                 ["overview", "Overview"],
                 ["diffs", `Diff Explorer (${clusters.length})`],
-                ["latency", "Latency & Stats"],
+                ["requests", `Requests (${comparisons.length})`],
+                ["latency", "Latency & ML"],
                 ["rules", `Rules & Override (${rules.length})`],
                 ["report", "Release Report"],
               ] as [Tab, string][]
@@ -904,7 +938,11 @@ export default function DashboardPage() {
                         >
                           {c.severity}
                         </span>
-                        <strong>{c.diff_class}</strong> · <code>{c.route}</code> ·{" "}
+                        <strong>{c.diff_class}</strong>{" "}
+                        <span className="sp-pill" style={{ fontSize: "0.68rem", padding: "0.12rem 0.45rem", color: c.kind === "removed" ? "#fca5a5" : c.kind === "added" ? "#86efac" : "#fde68a" }}>
+                          {c.kind}
+                        </span>{" "}
+                        · <code>{c.route}</code> ·{" "}
                         <code style={{ color: "var(--sky)" }}>{c.normalized_path}</code>
                       </div>
                       <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
@@ -945,16 +983,16 @@ export default function DashboardPage() {
                           <div style={{ fontSize: "0.72rem", color: "#86efac", marginBottom: "0.4rem", fontWeight: 600 }}>
                             PRODUCTION v1 (baseline)
                           </div>
-                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: "#e2e8f0" }}>
-                            {JSON.stringify(c.sample_prod, null, 2)}
+                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: c.kind === "added" ? "#94a3b8" : "#e2e8f0" }}>
+                            {c.kind === "added" ? "<KEY ABSENT in v1>" : JSON.stringify(c.sample_prod, null, 2)}
                           </pre>
                         </div>
                         <div style={{ background: "var(--bg)", border: "1px solid rgba(239,68,68,0.3)", borderRadius: 8, padding: "0.75rem" }}>
                           <div style={{ fontSize: "0.72rem", color: "#fca5a5", marginBottom: "0.4rem", fontWeight: 600 }}>
                             SHADOW v2 (candidate)
                           </div>
-                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: "#e2e8f0" }}>
-                            {JSON.stringify(c.sample_shadow, null, 2)}
+                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: c.kind === "removed" ? "#fca5a5" : "#e2e8f0" }}>
+                            {c.kind === "removed" ? "<KEY REMOVED in v2>" : JSON.stringify(c.sample_shadow, null, 2)}
                           </pre>
                         </div>
                       </div>
@@ -966,9 +1004,105 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {/* LATENCY & STATS TAB */}
+        {/* REQUEST TRACE EXPLORER TAB */}
+        {tab === "requests" && (
+          <div className="sp-card" style={{ overflowX: "auto" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
+              <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Per-Request Shadow Comparison Trace</h3>
+              <span className="sp-pill">{comparisons.length} recent requests</span>
+            </div>
+            {comparisons.length === 0 ? (
+              <div style={{ color: "var(--muted)", fontSize: "0.85rem" }}>No requests recorded for this release yet.</div>
+            ) : (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.8rem" }}>
+                <thead>
+                  <tr style={{ textAlign: "left", color: "var(--muted)", borderBottom: "1px solid var(--border)" }}>
+                    <th style={{ padding: "0.5rem 0.6rem" }}>Request ID</th>
+                    <th style={{ padding: "0.5rem 0.6rem" }}>Route</th>
+                    <th style={{ padding: "0.5rem 0.6rem" }}>Status (v1 → v2)</th>
+                    <th style={{ padding: "0.5rem 0.6rem" }}>Latency (v1 → v2)</th>
+                    <th style={{ padding: "0.5rem 0.6rem" }}>Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparisons.map((row) => {
+                    const delta = row.shadow_latency_ms !== null ? row.shadow_latency_ms - row.prod_latency_ms : null;
+                    return (
+                      <tr key={row.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                        <td style={{ padding: "0.5rem 0.6rem", color: "var(--dim)" }}>
+                          <code>{row.request_id.slice(0, 22)}</code>
+                        </td>
+                        <td style={{ padding: "0.5rem 0.6rem" }}>
+                          <code>{row.route}</code>
+                        </td>
+                        <td style={{ padding: "0.5rem 0.6rem" }}>
+                          <span style={{ color: row.prod_status === row.shadow_status ? "#86efac" : "#fca5a5" }}>
+                            {row.prod_status} → {row.shadow_status ?? "ERR"}
+                          </span>
+                        </td>
+                        <td style={{ padding: "0.5rem 0.6rem" }}>
+                          {row.prod_latency_ms}ms → {row.shadow_latency_ms ?? "—"}ms{" "}
+                          {delta !== null && (
+                            <span style={{ color: delta > 20 ? "#fca5a5" : "var(--dim)", fontSize: "0.72rem" }}>
+                              ({delta >= 0 ? "+" : ""}{delta.toFixed(0)}ms)
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ padding: "0.5rem 0.6rem" }}>
+                          {row.identical ? (
+                            <span className="sp-pill" style={{ background: "var(--green-bg)", color: "var(--green)", borderColor: "transparent" }}>
+                              MATCH
+                            </span>
+                          ) : (
+                            <span className="sp-pill" style={{ background: "var(--red-bg)", color: "#fca5a5", borderColor: "transparent" }}>
+                              {row.diff_class || "DIFF"} ({row.severity})
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* LATENCY & ML TAB */}
         {tab === "latency" && (
           <div style={{ display: "grid", gap: "1rem" }}>
+            {mlSummary && (
+              <div className="sp-card">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.75rem" }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: "0.95rem" }}>ML Diff Classifier &amp; Feature Importance</h3>
+                    <div style={{ fontSize: "0.76rem", color: "var(--muted)", marginTop: "0.2rem" }}>
+                      {mlSummary.model} · {mlSummary.split_strategy}
+                    </div>
+                  </div>
+                  <span className="sp-pill" style={{ borderColor: "var(--indigo)", color: "#c7d2fe" }}>
+                    Release-split acc: {(mlSummary.ml_accuracy * 100).toFixed(0)}% ({mlSummary.train_samples} train / {mlSummary.test_samples} held-out)
+                  </span>
+                </div>
+                <div style={{ display: "grid", gap: "0.45rem", marginBottom: "0.75rem" }}>
+                  {mlSummary.feature_importances.slice(0, 6).map((fi) => (
+                    <div key={fi.feature}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.18rem" }}>
+                        <code>{fi.feature}</code>
+                        <span>{(fi.importance * 100).toFixed(1)}%</span>
+                      </div>
+                      <div style={{ height: 7, background: "var(--bg)", borderRadius: 4, overflow: "hidden" }}>
+                        <div style={{ width: `${Math.max(fi.importance * 100, 1.5)}%`, height: "100%", background: "linear-gradient(90deg, #4f46e5, #38bdf8)" }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ fontSize: "0.74rem", color: "var(--dim)" }}>
+                  <strong>Authority rule:</strong> {mlSummary.rules_baseline_note}<br />
+                  <strong>Honest limit:</strong> {mlSummary.honest_limit}
+                </div>
+              </div>
+            )}
             {!verdict || verdict.latency_by_route.length === 0 ? (
               <div className="sp-card" style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
                 No latency data yet — run a live shadow test above.
@@ -1102,6 +1236,23 @@ export default function DashboardPage() {
               <div style={{ display: "flex", gap: "0.5rem" }}>
                 <button className="sp-btn" disabled={runningTriage || selectedId === null} onClick={() => void runTriageNow()}>
                   {runningTriage ? "Generating..." : "Generate with Gemini"}
+                </button>
+                <button
+                  className="sp-btn"
+                  disabled={!triage?.report_markdown}
+                  onClick={() => {
+                    if (triage?.report_markdown) {
+                      const blob = new Blob([triage.report_markdown], { type: "text/markdown" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `shadowprod-report-${triage.version}.md`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }
+                  }}
+                >
+                  Download .md
                 </button>
                 <button
                   className="sp-btn sp-btn-primary"
