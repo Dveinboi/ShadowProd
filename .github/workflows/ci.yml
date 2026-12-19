@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install dev tools
-        run: pip install ruff mypy pydantic pydantic-settings fastapi httpx sqlalchemy redis pyyaml scipy numpy scikit-learn ruptures
+        run: pip install ruff mypy pydantic pydantic-settings fastapi httpx sqlalchemy redis==5.2.1 pyyaml scipy numpy scikit-learn ruptures
       - name: Ruff check
         run: ruff check demo-app services agents tests
       - name: Mypy type check (per service)
