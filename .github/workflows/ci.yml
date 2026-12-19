@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
       - name: Install dev tools
         run: pip install ruff mypy pydantic pydantic-settings fastapi httpx sqlalchemy redis pyyaml scipy numpy scikit-learn ruptures
       - name: Ruff check
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
       - name: Install dependencies
         run: |
           pip install pytest pytest-asyncio httpx fastapi pydantic pydantic-settings sqlalchemy psycopg[binary] redis pyyaml hypothesis scipy numpy scikit-learn ruptures
