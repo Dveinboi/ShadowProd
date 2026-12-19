@@ -5,6 +5,7 @@ from datetime import UTC, timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,6 +24,28 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(title="ShadowProd Demo App", version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _effective_bugs(
+    x_shadow_seeded_bugs: str | None = None,
+    x_shadow_request: str | None = None,
+) -> set[str]:
+    settings = get_settings()
+    if settings.app_version != "v2":
+        return set()
+    if x_shadow_seeded_bugs is not None and (x_shadow_request or "").lower() == "true":
+        return {
+            b.strip()
+            for b in x_shadow_seeded_bugs.split(",")
+            if b.strip() and b.strip() != "none"
+        }
+    return settings.active_bugs
 
 
 class OrderItemRequest(BaseModel):
@@ -46,9 +69,11 @@ async def list_products(
     limit: int = Query(default=10, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     category: str | None = None,
+    x_shadow_seeded_bugs: str | None = Header(default=None),
+    x_shadow_request: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    bugs = get_settings().active_bugs
+    bugs = _effective_bugs(x_shadow_seeded_bugs, x_shadow_request)
     effective_offset = offset + 1 if "pagination_off_by_one" in bugs and offset > 0 else offset
 
     stmt = select(Product).order_by(Product.id)
@@ -82,9 +107,11 @@ async def list_products(
 @app.get("/api/products/search")
 def search_products(
     q: str = Query(min_length=1),
+    x_shadow_seeded_bugs: str | None = Header(default=None),
+    x_shadow_request: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    bugs = get_settings().active_bugs
+    bugs = _effective_bugs(x_shadow_seeded_bugs, x_shadow_request)
     if "rare_500" in bugs and q.lower() == "crash":
         raise HTTPException(status_code=500, detail="Simulated rare search failure")
 
@@ -131,9 +158,10 @@ def get_product(product_id: int, db: Session = Depends(get_db)) -> dict[str, Any
 def create_order(
     payload: CreateOrderRequest,
     x_shadow_request: str | None = Header(default=None),
+    x_shadow_seeded_bugs: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    bugs = get_settings().active_bugs
+    bugs = _effective_bugs(x_shadow_seeded_bugs, x_shadow_request)
     is_shadow = (x_shadow_request or "").lower() == "true"
 
     if "rare_500" in bugs and any(item.quantity == 99 for item in payload.items):
@@ -192,8 +220,13 @@ def create_order(
 
 
 @app.get("/api/orders/{order_id}")
-def get_order(order_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    bugs = get_settings().active_bugs
+def get_order(
+    order_id: int,
+    x_shadow_request: str | None = Header(default=None),
+    x_shadow_seeded_bugs: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    bugs = _effective_bugs(x_shadow_seeded_bugs, x_shadow_request)
     order = db.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")

@@ -68,14 +68,15 @@ class DeterministicFallbackBackend:
 class GeminiLLMBackend:
     """Live Gemini API backend for AI diff triage."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.0-flash") -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
         self._api_key = api_key
         self._model = model
 
     def triage(self, cluster: DiffClusterInput) -> TriageResult:
         prompt = (
             "You are a senior SRE triaging a shadow-production diff cluster. "
-            "Respond ONLY with valid JSON matching keys: explanation, likely_cause, suggested_severity.\n"
+            "Respond ONLY with valid JSON matching keys: explanation, likely_cause, suggested_severity. "
+            "Keep explanation to 1-2 concise sentences and likely_cause to 1 concrete sentence.\n"
             f"Route: {cluster.route}\n"
             f"Path: {cluster.normalized_path}\n"
             f"Class: {cluster.diff_class} (severity={cluster.severity}, affected={cluster.affected_count})\n"
@@ -92,10 +93,12 @@ class GeminiLLMBackend:
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json"},
             },
-            timeout=15.0,
+            timeout=25.0,
         )
         resp.raise_for_status()
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if text.startswith("```"):
+            text = text.strip("`").removeprefix("json").strip()
         data = json.loads(text)
         return TriageResult(
             signature=cluster.signature,
@@ -109,7 +112,9 @@ class GeminiLLMBackend:
 def default_backend() -> LLMBackend:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
-        return GeminiLLMBackend(api_key=api_key, model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"))
+        return GeminiLLMBackend(
+            api_key=api_key, model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        )
     return DeterministicFallbackBackend()
 
 

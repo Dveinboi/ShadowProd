@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.queue import CaptureRecord, QueuePublisher, RedisStreamPublisher
@@ -17,6 +19,13 @@ from app.redaction import (
     redact_headers,
     should_sample,
 )
+
+
+def _normalize_base_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        return f"http://{cleaned}"
+    return cleaned
 
 
 class ProxyState:
@@ -52,7 +61,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     state.buffer = asyncio.Queue(maxsize=settings.mirror_queue_maxsize)
     if state.http_client is None:
         state.http_client = httpx.AsyncClient(
-            base_url=settings.prod_url,
+            base_url=_normalize_base_url(settings.prod_url),
             timeout=settings.proxy_timeout_seconds,
             limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
         )
@@ -79,6 +88,12 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(title="ShadowProd Mirror Proxy", version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/proxy-health")
@@ -117,13 +132,19 @@ async def mirror_proxy(request: Request, path: str) -> Response:
     target_path = f"/{path}" if path else "/"
     start = time.perf_counter()
     assert state.http_client is not None
-    prod_resp = await state.http_client.request(
-        method=request.method,
-        url=target_path,
-        params=request.query_params,
-        headers=forward_headers,
-        content=raw_body,
-    )
+    try:
+        prod_resp = await state.http_client.request(
+            method=request.method,
+            url=target_path,
+            params=request.query_params,
+            headers=forward_headers,
+            content=raw_body,
+        )
+    except httpx.HTTPError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"detail": f"Upstream prod unreachable: {exc}"},
+        )
     prod_latency_ms = (time.perf_counter() - start) * 1000.0
 
     # Non-blocking async tee with sampling, PII redaction, and bounded backpressure
@@ -132,6 +153,7 @@ async def mirror_proxy(request: Request, path: str) -> Response:
         resp_ct = prod_resp.headers.get("content-type")
         capped_req_body = raw_body[: settings.max_body_bytes]
         capped_resp_body = prod_resp.content[: settings.max_body_bytes]
+        rc_id = request.headers.get("x-release-candidate-id") or settings.release_candidate_id
 
         record = CaptureRecord(
             request_id=request_id,
@@ -146,7 +168,7 @@ async def mirror_proxy(request: Request, path: str) -> Response:
             prod_headers=redact_headers(dict(prod_resp.headers)),
             prod_body=redact_body(capped_resp_body, resp_ct),
             prod_latency_ms=round(prod_latency_ms, 3),
-            release_candidate_id=settings.release_candidate_id,
+            release_candidate_id=rc_id,
         )
         try:
             state.buffer.put_nowait(record)

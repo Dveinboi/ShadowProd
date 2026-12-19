@@ -1,23 +1,63 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
 import os
+import time
+from collections import defaultdict
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
+import httpx
+import numpy as np
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
-# Reuse Result Store models from verdict service
-from services.verdict.app.models import ManualOverride, Release, VerdictRecord
+from agents.triage import AgentOrchestrator, DiffClusterInput, TriageResult
+from services.verdict.app.models import (
+    Base,
+    Comparison,
+    DiffRecord,
+    ManualOverride,
+    NormalizationRule,
+    Release,
+    VerdictRecord,
+)
+
+# Load sibling microservice modules cleanly (hyphenated directory name safe)
+_PIPELINE_PATH = Path(__file__).resolve().parent / "pipeline.py"
+_pipeline_spec = importlib.util.spec_from_file_location("_gate_pipeline", _PIPELINE_PATH)
+assert _pipeline_spec and _pipeline_spec.loader
+_pipeline = importlib.util.module_from_spec(_pipeline_spec)
+_pipeline_spec.loader.exec_module(_pipeline)
 
 DATABASE_URL = os.getenv(
-    "DATABASE_URL", "postgresql+psycopg://shadow:shadow_results_password@localhost:5434/shadow_results"
+    "DATABASE_URL",
+    "postgresql+psycopg://shadow:shadow_results_password@localhost:5434/shadow_results",
 )
+PROD_URL = os.getenv("PROD_URL", "https://shadowprod-demo-v1.onrender.com").rstrip("/")
+PROXY_URL = os.getenv("PROXY_URL", "https://shadowprod-proxy.onrender.com").rstrip("/")
+SHADOW_URL = os.getenv("SHADOW_URL", "https://shadowprod-demo-v2.onrender.com").rstrip("/")
+
 _engine = create_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
     pool_pre_ping=True,
 )
 _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
+
+
+def _normalize_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        return f"http://{cleaned}"
+    return cleaned
 
 
 def get_db() -> Any:
@@ -28,7 +68,19 @@ def get_db() -> Any:
         db.close()
 
 
-app = FastAPI(title="ShadowProd Release Gate API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    Base.metadata.create_all(bind=_engine)
+    yield
+
+
+app = FastAPI(title="ShadowProd Release Gate API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class RegisterReleaseRequest(BaseModel):
@@ -42,6 +94,23 @@ class OverrideRequest(BaseModel):
     reason: str = Field(min_length=5)
 
 
+class CreateRuleRequest(BaseModel):
+    route_pattern: str = Field(min_length=1, max_length=255)
+    json_path: str = Field(min_length=1, max_length=512)
+    rule_type: str = Field(pattern="^(ignore|mask|tolerance)$")
+    reason: str = ""
+    created_by: str = "engineer"
+    approved: bool = True
+
+
+class DemoRunRequest(BaseModel):
+    version: str = Field(default="v2-demo", min_length=1, max_length=64)
+    git_sha: str = Field(default="demo001", min_length=4, max_length=64)
+    seeded_bugs: list[str] = Field(default_factory=list)
+    samples_per_route: int = Field(default=8, ge=3, le=30)
+    run_ai_triage: bool = True
+
+
 def github_check_conclusion(decision: str) -> str:
     if decision == "APPROVE":
         return "success"
@@ -50,9 +119,251 @@ def github_check_conclusion(decision: str) -> str:
     return "action_required"
 
 
+def _build_ml_scorer(ml_mods: dict[str, Any]) -> Any:
+    """Train a lightweight LearnedDiffClassifier on canonical seeded clusters."""
+    feat_mod = ml_mods["features"]
+    clf_mod = ml_mods["classifier"]
+    inp_cls = feat_mod.DiffClusterFeaturesInput
+
+    items = []
+    labels = []
+    for rel in ("t1", "t2", "t3"):
+        items.append(
+            inp_cls(
+                release_id=rel,
+                json_path="$.total_cents",
+                kind="removed",
+                cluster_size=20,
+                total_requests=30,
+                is_money_field=True,
+            )
+        )
+        labels.append("REGRESSION")
+        items.append(
+            inp_cls(
+                release_id=rel,
+                json_path="$._status",
+                kind="status_changed",
+                cluster_size=5,
+                total_requests=30,
+            )
+        )
+        labels.append("REGRESSION")
+        items.append(
+            inp_cls(
+                release_id=rel,
+                json_path="$.tax_cents",
+                kind="changed",
+                cluster_size=15,
+                total_requests=30,
+                is_money_field=True,
+                relative_numeric_delta=0.01,
+            )
+        )
+        labels.append("REGRESSION")
+        items.append(
+            inp_cls(
+                release_id=rel,
+                json_path="$.promo_badge",
+                kind="added",
+                cluster_size=25,
+                total_requests=30,
+            )
+        )
+        labels.append("HARMLESS")
+        items.append(
+            inp_cls(
+                release_id=rel,
+                json_path="$.created_at",
+                kind="changed",
+                cluster_size=30,
+                total_requests=30,
+                has_volatile_pattern=True,
+            )
+        )
+        labels.append("NOISE")
+
+    clf = clf_mod.LearnedDiffClassifier(n_estimators=40, random_state=42)
+    clf.fit(items, labels)
+    return clf
+
+
+def _cluster_diffs(
+    db: Session,
+    release_id: int,
+    diff_mods: dict[str, Any] | None = None,
+    ml_mods: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    comps = list(db.scalars(select(Comparison).where(Comparison.release_id == release_id)).all())
+    comp_map = {c.id: c for c in comps}
+    total_reqs = max(len(comps), 1)
+    if not comp_map:
+        return []
+
+    raw_diffs = list(
+        db.scalars(select(DiffRecord).where(DiffRecord.comparison_id.in_(comp_map.keys()))).all()
+    )
+    if not raw_diffs:
+        return []
+
+    classifier = diff_mods["classifier"] if diff_mods else _pipeline.load_diff_engine()["classifier"]
+    ml = ml_mods or _pipeline.load_ml_layer()
+    ml_clf = _build_ml_scorer(ml)
+    feat_cls = ml["features"].DiffClusterFeaturesInput
+
+    groups: dict[str, dict[str, Any]] = {}
+    for d in raw_diffs:
+        comp = comp_map[d.comparison_id]
+        norm_path = classifier.normalize_json_path(d.json_path)
+        entry = groups.get(d.signature)
+        if entry is None:
+            lower = norm_path.lower()
+            is_money = "cents" in lower or "price" in lower or "tax" in lower
+            if d.kind == "status_changed":
+                diff_class, severity = "STATUS_REGRESSION", "Critical"
+            elif d.kind in ("removed", "type_changed"):
+                diff_class, severity = "SCHEMA_BREAKING", "High"
+            elif d.kind == "added":
+                diff_class, severity = "ADDITIVE_CHANGE", "Low"
+            elif d.kind == "header_changed":
+                diff_class, severity = "VALUE_CHANGE", "Medium"
+            else:
+                diff_class = "VALUE_CHANGE"
+                severity = "High" if is_money else "Medium"
+
+            entry = {
+                "signature": d.signature,
+                "route": comp.route,
+                "json_path": d.json_path,
+                "normalized_path": norm_path,
+                "kind": d.kind,
+                "diff_class": diff_class,
+                "severity": severity,
+                "affected_count": 0,
+                "sample_prod": d.prod_value,
+                "sample_shadow": d.shadow_value,
+                "is_money_field": is_money,
+            }
+            groups[d.signature] = entry
+        entry["affected_count"] += 1
+
+    clusters = list(groups.values())
+    for c in clusters:
+        feat = feat_cls(
+            release_id=str(release_id),
+            json_path=c["normalized_path"],
+            kind=c["kind"],
+            cluster_size=c["affected_count"],
+            total_requests=total_reqs,
+            is_money_field=c["is_money_field"],
+            has_volatile_pattern="created_at" in c["normalized_path"]
+            or c["normalized_path"].split(".")[-1] == "id",
+        )
+        ml_label, ml_prob = ml_clf.score(feat)
+        c["ml_label"] = ml_label
+        c["ml_probability"] = ml_prob
+        c.pop("is_money_field", None)
+
+    sev_rank = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Ignored": 0}
+    clusters.sort(key=lambda x: (sev_rank.get(x["severity"], 0), x["affected_count"]), reverse=True)
+    return clusters
+
+
+def _route_latency_summary(comps: list[Comparison]) -> list[dict[str, Any]]:
+    by_route: dict[str, dict[str, list[float] | int]] = defaultdict(
+        lambda: {"prod": [], "shadow": [], "prod_err": 0, "shadow_err": 0, "samples": 0}
+    )
+    for c in comps:
+        bucket = by_route[c.route]
+        bucket["samples"] = int(bucket["samples"]) + 1  # type: ignore[arg-type]
+        if c.prod_status >= 500:
+            bucket["prod_err"] = int(bucket["prod_err"]) + 1  # type: ignore[arg-type]
+        if c.shadow_status is None or c.shadow_status >= 500:
+            bucket["shadow_err"] = int(bucket["shadow_err"]) + 1  # type: ignore[arg-type]
+        bucket["prod"].append(float(c.prod_latency_ms))  # type: ignore[union-attr]
+        if c.shadow_latency_ms is not None:
+            bucket["shadow"].append(float(c.shadow_latency_ms))  # type: ignore[union-attr]
+
+    out: list[dict[str, Any]] = []
+    for route, b in sorted(by_route.items()):
+        p_arr = np.array(b["prod"], dtype=float) if b["prod"] else np.array([0.0])
+        s_arr = np.array(b["shadow"], dtype=float) if b["shadow"] else np.array([0.0])
+        p95_prod = float(np.percentile(p_arr, 95))
+        p95_shadow = float(np.percentile(s_arr, 95))
+        delta_pct = ((p95_shadow - p95_prod) / p95_prod * 100.0) if p95_prod > 0 else 0.0
+        out.append(
+            {
+                "route": route,
+                "samples": b["samples"],
+                "prod_p50": round(float(np.percentile(p_arr, 50)), 2),
+                "prod_p95": round(p95_prod, 2),
+                "prod_p99": round(float(np.percentile(p_arr, 99)), 2),
+                "shadow_p50": round(float(np.percentile(s_arr, 50)), 2),
+                "shadow_p95": round(p95_shadow, 2),
+                "shadow_p99": round(float(np.percentile(s_arr, 99)), 2),
+                "p95_delta_pct": round(delta_pct, 1),
+                "prod_errors": b["prod_err"],
+                "shadow_errors": b["shadow_err"],
+            }
+        )
+    return out
+
+
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(db: Session = Depends(get_db)) -> dict[str, Any]:
+    db_ok = True
+    try:
+        db.scalar(select(Release.id).limit(1))
+    except Exception:
+        db_ok = False
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database_connected": db_ok,
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "prod_url": _normalize_url(PROD_URL),
+        "proxy_url": _normalize_url(PROXY_URL),
+        "shadow_url": _normalize_url(SHADOW_URL),
+    }
+
+
+@app.get("/releases")
+def list_releases(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    releases = list(db.scalars(select(Release).order_by(Release.id.desc()).limit(30)).all())
+    out: list[dict[str, Any]] = []
+    for rel in releases:
+        verdict = db.scalar(
+            select(VerdictRecord)
+            .where(VerdictRecord.release_id == rel.id)
+            .order_by(VerdictRecord.id.desc())
+            .limit(1)
+        )
+        override = db.scalar(
+            select(ManualOverride)
+            .where(ManualOverride.release_id == rel.id)
+            .order_by(ManualOverride.id.desc())
+            .limit(1)
+        )
+        comps = list(db.scalars(select(Comparison).where(Comparison.release_id == rel.id)).all())
+        total = len(comps)
+        matched = sum(1 for c in comps if c.identical)
+        decision = override.decision if override else (verdict.decision if verdict else rel.status)
+        confidence = 1.0 if override else (verdict.confidence if verdict else 0.0)
+        out.append(
+            {
+                "id": rel.id,
+                "version": rel.version,
+                "git_sha": rel.git_sha,
+                "status": rel.status,
+                "decision": decision,
+                "github_check_conclusion": github_check_conclusion(decision),
+                "confidence": confidence,
+                "samples": total,
+                "match_rate": round(matched / total, 4) if total > 0 else 0.0,
+                "started_at": rel.started_at.isoformat(),
+            }
+        )
+    return out
 
 
 @app.post("/releases", status_code=201)
@@ -85,6 +396,10 @@ def get_verdict(release_id: int, db: Session = Depends(get_db)) -> dict[str, Any
         .order_by(VerdictRecord.id.desc())
         .limit(1)
     )
+    comps = list(db.scalars(select(Comparison).where(Comparison.release_id == release_id)).all())
+    total = len(comps)
+    matched = sum(1 for c in comps if c.identical)
+    latency_routes = _route_latency_summary(comps)
 
     if override:
         decision = override.decision
@@ -108,7 +423,141 @@ def get_verdict(release_id: int, db: Session = Depends(get_db)) -> dict[str, Any
         "decision": decision,
         "github_check_conclusion": github_check_conclusion(decision),
         "confidence": confidence,
+        "samples": total,
+        "match_rate": round(matched / total, 4) if total > 0 else 0.0,
         "evidence": evidence,
+        "latency_by_route": latency_routes,
+    }
+
+
+@app.get("/releases/{release_id}/diffs")
+def get_release_diffs(release_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    rel = db.get(Release, release_id)
+    if not rel:
+        raise HTTPException(status_code=404, detail="Release not found")
+    clusters = _cluster_diffs(db, release_id)
+    return {"release_id": release_id, "version": rel.version, "clusters": clusters}
+
+
+@app.get("/releases/{release_id}/comparisons")
+def get_release_comparisons(release_id: int, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rel = db.get(Release, release_id)
+    if not rel:
+        raise HTTPException(status_code=404, detail="Release not found")
+    comps = list(
+        db.scalars(
+            select(Comparison)
+            .where(Comparison.release_id == release_id)
+            .order_by(Comparison.id.desc())
+            .limit(50)
+        ).all()
+    )
+    return [
+        {
+            "id": c.id,
+            "request_id": c.request_id,
+            "route": c.route,
+            "method": c.method,
+            "prod_status": c.prod_status,
+            "shadow_status": c.shadow_status,
+            "prod_latency_ms": round(c.prod_latency_ms, 2),
+            "shadow_latency_ms": round(c.shadow_latency_ms, 2) if c.shadow_latency_ms is not None else None,
+            "identical": c.identical,
+            "diff_class": c.diff_class,
+            "severity": c.severity,
+        }
+        for c in comps
+    ]
+
+
+@app.post("/releases/{release_id}/triage")
+def run_release_triage(release_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    rel = db.get(Release, release_id)
+    if not rel:
+        raise HTTPException(status_code=404, detail="Release not found")
+
+    clusters = _cluster_diffs(db, release_id)
+    verdict_info = get_verdict(release_id, db)
+
+    orch = AgentOrchestrator(budget_cap_usd=0.50)
+    using_live_llm = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    findings: list[TriageResult] = []
+    suggested_rules: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for c in clusters[:5]:
+        inp = DiffClusterInput(
+            signature=c["signature"],
+            route=c["route"],
+            normalized_path=c["normalized_path"],
+            diff_class=c["diff_class"],
+            severity=c["severity"],
+            affected_count=c["affected_count"],
+            sample_prod=json.dumps(c["sample_prod"])[:400],
+            sample_shadow=json.dumps(c["sample_shadow"])[:400],
+        )
+        try:
+            res = orch.triage_cluster(inp)
+            findings.append(res)
+        except Exception as exc:
+            errors.append(f"{c['signature']}: {exc}")
+            # Safe fallback explanation if Gemini rate-limits
+            findings.append(
+                TriageResult(
+                    signature=c["signature"],
+                    explanation=f"{c['diff_class']} on {c['route']} at {c['normalized_path']} affecting {c['affected_count']} requests.",
+                    likely_cause="Candidate v2 altered response output relative to baseline v1.",
+                    suggested_severity=c["severity"],
+                    estimated_cost_usd=0.0,
+                )
+            )
+
+        suggestion = orch.suggest_rule(inp)
+        if suggestion is not None:
+            existing_rule = db.scalar(
+                select(NormalizationRule).where(
+                    NormalizationRule.route_pattern == suggestion.route_pattern,
+                    NormalizationRule.json_path == suggestion.json_path,
+                )
+            )
+            if not existing_rule:
+                rule_row = NormalizationRule(
+                    route_pattern=suggestion.route_pattern,
+                    json_path=suggestion.json_path,
+                    rule_type=suggestion.rule_type,
+                    reason=suggestion.reason,
+                    created_by="ai-rule-agent",
+                    approved=False,
+                )
+                db.add(rule_row)
+                db.commit()
+                db.refresh(rule_row)
+                suggested_rules.append(
+                    {
+                        "id": rule_row.id,
+                        "route_pattern": rule_row.route_pattern,
+                        "json_path": rule_row.json_path,
+                        "rule_type": rule_row.rule_type,
+                        "reason": rule_row.reason,
+                        "approved": rule_row.approved,
+                    }
+                )
+
+    report_md = orch.write_release_report(
+        release=rel.version,
+        decision=verdict_info["decision"],
+        match_rate=verdict_info["match_rate"],
+        findings=findings,
+    )
+    return {
+        "release_id": release_id,
+        "version": rel.version,
+        "backend": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") if using_live_llm and not errors else "deterministic-fallback",
+        "spent_usd": orch.spent_usd,
+        "findings": [f.model_dump() for f in findings],
+        "suggested_rules": suggested_rules,
+        "report_markdown": report_md,
+        "errors": errors,
     }
 
 
@@ -134,4 +583,274 @@ def override_verdict(
         "github_check_conclusion": github_check_conclusion(payload.decision),
         "actor": payload.actor,
         "reason": payload.reason,
+    }
+
+
+@app.get("/rules")
+def list_rules(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = list(db.scalars(select(NormalizationRule).order_by(NormalizationRule.id.desc())).all())
+    return [
+        {
+            "id": r.id,
+            "route_pattern": r.route_pattern,
+            "json_path": r.json_path,
+            "rule_type": r.rule_type,
+            "reason": r.reason,
+            "created_by": r.created_by,
+            "approved": r.approved,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/rules", status_code=201)
+def create_rule(payload: CreateRuleRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    row = NormalizationRule(
+        route_pattern=payload.route_pattern,
+        json_path=payload.json_path,
+        rule_type=payload.rule_type,
+        reason=payload.reason,
+        created_by=payload.created_by,
+        approved=payload.approved,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "approved": row.approved, "json_path": row.json_path}
+
+
+@app.post("/rules/{rule_id}/approve")
+def approve_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    row = db.get(NormalizationRule, rule_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    row.approved = True
+    db.commit()
+    return {"id": row.id, "approved": True}
+
+
+@app.delete("/rules/{rule_id}")
+def delete_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str, bool]:
+    row = db.get(NormalizationRule, rule_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    db.delete(row)
+    db.commit()
+    return {"deleted": True}
+
+
+@app.post("/demo/run")
+async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Execute real shadow traffic against live demo-v1 & demo-v2, diff, score, and persist."""
+    diff_mods = _pipeline.load_diff_engine()
+    verdict_mods = _pipeline.load_verdict_engine()
+    ml_mods = _pipeline.load_ml_layer()
+
+    norm_cfg = diff_mods["normalizer"].NormalizationConfig(mask_patterns=True)
+    # Apply approved ignore rules from Postgres!
+    approved_rules = list(
+        db.scalars(select(NormalizationRule).where(NormalizationRule.approved.is_(True))).all()
+    )
+    norm_cfg.ignore_paths = {r.json_path for r in approved_rules if r.rule_type == "ignore"}
+
+    unique_version = payload.version
+    if db.scalar(select(Release).where(Release.version == unique_version)):
+        unique_version = f"{payload.version}-{int(time.time()) % 10000}"
+
+    rel = Release(git_sha=payload.git_sha, version=unique_version, status="RUNNING")
+    db.add(rel)
+    db.commit()
+    db.refresh(rel)
+
+    bugs_header = ",".join(payload.seeded_bugs) if payload.seeded_bugs else "none"
+    prod_base = _normalize_url(PROD_URL)
+    shadow_base = _normalize_url(SHADOW_URL)
+
+    scenarios: list[tuple[str, str, str, dict[str, Any] | None]] = [
+        ("GET", "/api/products?limit=3&offset=1", "GET /api/products", None),
+        ("GET", "/api/products/search?q=keyboard", "GET /api/products/search", None),
+        ("GET", "/api/products/search?q=crash", "GET /api/products/search", None),
+        (
+            "POST",
+            "/api/orders",
+            "POST /api/orders",
+            {"customer_email": "demo@example.com", "items": [{"product_id": 1, "quantity": 1}]},
+        ),
+    ]
+
+    route_stats: dict[str, Any] = defaultdict(
+        lambda: {
+            "samples": 0,
+            "identical": 0,
+            "prod_errors": 0,
+            "shadow_errors": 0,
+            "critical_diffs": 0,
+            "schema_breaking_diffs": 0,
+            "prod_latencies": [],
+            "shadow_latencies": [],
+        }
+    )
+    latency_diff_series: list[float] = []
+
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        for i in range(payload.samples_per_route):
+            for method, url_path, route_label, body in scenarios:
+                req_id = f"demo-{rel.id}-{i}-{route_label.replace(' ', '_')}"
+
+                t0 = time.perf_counter()
+                p_resp = await client.request(method, f"{prod_base}{url_path}", json=body)
+                p_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                shadow_headers = {
+                    "X-Shadow-Request": "true",
+                    "X-Shadow-Seeded-Bugs": bugs_header,
+                    "X-Request-Id": req_id,
+                }
+                t1 = time.perf_counter()
+                s_resp = await client.request(
+                    method, f"{shadow_base}{url_path}", json=body, headers=shadow_headers
+                )
+                s_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+
+                p_body = p_resp.text
+                s_body = s_resp.text
+                # Normalize ephemeral order IDs so POST /api/orders matches across DB writes
+                if route_label == "POST /api/orders":
+                    try:
+                        pj = json.loads(p_body)
+                        sj = json.loads(s_body)
+                        pj.pop("id", None)
+                        pj.pop("outbound_dispatched", None)
+                        sj.pop("id", None)
+                        sj.pop("outbound_dispatched", None)
+                        p_body = json.dumps(pj)
+                        s_body = json.dumps(sj)
+                    except json.JSONDecodeError:
+                        pass
+
+                diff_res = diff_mods["classifier"].run_diff_pipeline(
+                    route=route_label,
+                    prod_status=p_resp.status_code,
+                    shadow_status=s_resp.status_code,
+                    prod_headers=dict(p_resp.headers),
+                    shadow_headers=dict(s_resp.headers),
+                    prod_body=p_body,
+                    shadow_body=s_body,
+                    norm_config=norm_cfg,
+                )
+
+                comp = Comparison(
+                    release_id=rel.id,
+                    request_id=req_id,
+                    route=route_label,
+                    method=method,
+                    prod_status=p_resp.status_code,
+                    shadow_status=s_resp.status_code,
+                    prod_latency_ms=p_ms,
+                    shadow_latency_ms=s_ms,
+                    identical=diff_res.identical,
+                    diff_class=diff_res.top_class.value if diff_res.top_class else None,
+                    severity=diff_res.top_severity.value if diff_res.top_severity else None,
+                )
+                db.add(comp)
+                db.flush()
+
+                for d in diff_res.diffs:
+                    db.add(
+                        DiffRecord(
+                            comparison_id=comp.id,
+                            json_path=d.json_path,
+                            kind=d.kind.value,
+                            signature=d.signature,
+                            prod_value=d.prod_value,
+                            shadow_value=d.shadow_value,
+                        )
+                    )
+
+                rs = route_stats[route_label]
+                rs["samples"] += 1
+                if diff_res.identical:
+                    rs["identical"] += 1
+                if p_resp.status_code >= 500:
+                    rs["prod_errors"] += 1
+                if s_resp.status_code >= 500:
+                    rs["shadow_errors"] += 1
+                if diff_res.top_severity and diff_res.top_severity.value == "Critical":
+                    rs["critical_diffs"] += 1
+                if diff_res.top_class and diff_res.top_class.value in ("SCHEMA_BREAKING", "VALUE_CHANGE"):
+                    if diff_res.top_severity and diff_res.top_severity.value == "High":
+                        rs["schema_breaking_diffs"] += 1
+                rs["prod_latencies"].append(p_ms)
+                rs["shadow_latencies"].append(s_ms)
+                latency_diff_series.append(s_ms - p_ms)
+
+            await asyncio.sleep(0)
+
+    db.commit()
+
+    route_metrics_cls = verdict_mods["engine"].RouteMetrics
+    thresholds_cls = verdict_mods["engine"].VerdictThresholds
+    metrics = [
+        route_metrics_cls(
+            route=r_label,
+            samples=s["samples"],
+            identical_count=s["identical"],
+            prod_errors=s["prod_errors"],
+            shadow_errors=s["shadow_errors"],
+            critical_diffs=s["critical_diffs"],
+            schema_breaking_diffs=s["schema_breaking_diffs"],
+            prod_latencies_ms=s["prod_latencies"],
+            shadow_latencies_ms=s["shadow_latencies"],
+        )
+        for r_label, s in route_stats.items()
+    ]
+    verdict_out = verdict_mods["engine"].evaluate_verdict(
+        release=rel.version,
+        routes=metrics,
+        thresholds=thresholds_cls(min_samples_per_route=min(payload.samples_per_route, 5)),
+    )
+
+    # Run PELT change-point check on latency difference series
+    cp = ml_mods["changepoint"].detect_changepoints(
+        latency_diff_series, deploy_minute=0, penalty=3.0
+    )
+    evidence_list = list(verdict_out.evidence)
+    if cp.changepoints:
+        evidence_list.append(
+            {
+                "type": "ML_CHANGEPOINT",
+                "source": "ml",
+                "route": "all",
+                "detail": f"PELT detected latency shift at request index {cp.changepoints[:3]}",
+            }
+        )
+
+    v_row = VerdictRecord(
+        release_id=rel.id,
+        decision=verdict_out.decision.value,
+        confidence=verdict_out.confidence,
+        evidence=evidence_list,
+    )
+    rel.status = verdict_out.decision.value
+    db.add(v_row)
+    db.commit()
+
+    triage_out = None
+    if payload.run_ai_triage:
+        triage_out = run_release_triage(rel.id, db)
+
+    return {
+        "release_id": rel.id,
+        "version": rel.version,
+        "seeded_bugs": payload.seeded_bugs,
+        "verdict": {
+            "decision": verdict_out.decision.value,
+            "confidence": verdict_out.confidence,
+            "samples": verdict_out.samples,
+            "match_rate": verdict_out.match_rate,
+            "evidence": evidence_list,
+            "github_check_conclusion": github_check_conclusion(verdict_out.decision.value),
+        },
+        "triage": triage_out,
     }

@@ -81,3 +81,18 @@ class ManualOverride(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+class NormalizationRule(Base):
+    __tablename__ = "rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    route_pattern: Mapped[str] = mapped_column(String(255), nullable=False)
+    json_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    rule_type: Mapped[str] = mapped_column(String(32), nullable=False)  # ignore, mask, tolerance
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False, default="ai-agent")
+    approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
