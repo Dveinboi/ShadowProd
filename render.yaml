@@ -1,0 +1,70 @@
+services:
+  - type: web
+    name: shadowprod-demo-v1
+    runtime: docker
+    dockerfilePath: ./demo-app/Dockerfile
+    dockerContext: ./demo-app
+    plan: free
+    envVars:
+      - key: APP_VERSION
+        value: v1
+      - key: SEEDED_BUGS
+        value: none
+      - key: DATABASE_URL
+        sync: false # Paste Neon prod-db URL
+
+  - type: web
+    name: shadowprod-demo-v2
+    runtime: docker
+    dockerfilePath: ./demo-app/Dockerfile
+    dockerContext: ./demo-app
+    plan: free
+    envVars:
+      - key: APP_VERSION
+        value: v2
+      - key: SEEDED_BUGS
+        value: none
+      - key: DATABASE_URL
+        sync: false # Paste Neon shadow-db URL
+
+  - type: web
+    name: shadowprod-proxy
+    runtime: docker
+    dockerfilePath: ./services/proxy/Dockerfile
+    dockerContext: ./services/proxy
+    plan: free
+    envVars:
+      - key: PROD_URL
+        fromService:
+          type: web
+          name: shadowprod-demo-v1
+          property: hostport
+      - key: REDIS_URL
+        sync: false # Paste Upstash rediss:// URL
+      - key: SAMPLE_RATE
+        value: "1.0"
+
+  - type: worker
+    name: shadowprod-replayer
+    runtime: docker
+    dockerfilePath: ./services/replayer/Dockerfile
+    dockerContext: ./services/replayer
+    plan: free
+    envVars:
+      - key: SHADOW_URL
+        fromService:
+          type: web
+          name: shadowprod-demo-v2
+          property: hostport
+      - key: REDIS_URL
+        sync: false # Paste Upstash rediss:// URL
+
+  - type: web
+    name: shadowprod-gate-api
+    runtime: docker
+    dockerfilePath: ./services/gate-api/Dockerfile
+    dockerContext: .
+    plan: free
+    envVars:
+      - key: DATABASE_URL
+        sync: false # Paste Neon results-db URL
