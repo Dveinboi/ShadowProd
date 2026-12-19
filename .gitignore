@@ -17,6 +17,7 @@ htmlcov/
 node_modules/
 .next/
 out/
+next-env.d.ts
 
 # Environment & Secrets
 .env
