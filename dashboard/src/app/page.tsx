@@ -1,219 +1,166 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  FileText,
+  GitCompare,
+  History,
+  LayoutGrid,
+  Search,
+  Settings,
+  ShieldCheck,
+} from "lucide-react";
+import type {
+  ComparisonRow,
+  DiffCluster,
+  NavSection,
+  ProxyStats,
+  ReleaseSummary,
+  RuleItem,
+  TriageFinding,
+  TriageResponse,
+  VerdictDetail,
+} from "../lib/types";
+import {
+  formatDecision,
+  GATE_API,
+  PROXY_URL,
+} from "../lib/format";
+import {
+  Button,
+  Card,
+  ErrorState,
+  Modal,
+  Pill,
+  Tabs,
+  ToastHost,
+  Tooltip,
+  type ToastMessage,
+} from "../components/ui";
+import { OverviewScreen } from "../components/OverviewScreen";
+import { DiffExplorerScreen } from "../components/DiffExplorerScreen";
+import { LatencyScreen } from "../components/LatencyScreen";
+import { RulesScreen } from "../components/RulesScreen";
+import { HistoryScreen } from "../components/HistoryScreen";
+import { ReportScreen } from "../components/ReportScreen";
 
-const GATE_API =
-  process.env.NEXT_PUBLIC_GATE_API_URL || "https://shadowprod-gate-api.onrender.com";
-const PROXY_URL =
-  process.env.NEXT_PUBLIC_PROXY_URL || "https://shadowprod-proxy.onrender.com";
-
-type Decision = "APPROVE" | "BLOCK" | "NEEDS_REVIEW" | "RUNNING";
-type Tab = "overview" | "diffs" | "requests" | "latency" | "rules" | "report";
-
-interface HealthInfo {
-  status: string;
-  database_connected: boolean;
-  gemini_configured: boolean;
-  gemini_model: string;
-  prod_url: string;
-  proxy_url: string;
-  shadow_url: string;
-}
-
-interface ProxyStats {
-  total_requests: number;
-  mirrored_requests: number;
-  dropped_requests: number;
-  publish_errors: number;
-  buffer_size: number;
-}
-
-interface ReleaseSummary {
-  id: number;
-  version: string;
-  git_sha: string;
-  status: string;
-  decision: Decision;
-  github_check_conclusion: string;
-  confidence: number;
-  samples: number;
-  match_rate: number;
-  started_at: string;
-}
-
-interface EvidenceItem {
-  type: string;
-  route?: string;
-  detail?: string;
-  affected?: number;
-  source?: string;
-  actor?: string;
-  reason?: string;
-}
-
-interface RouteLatency {
-  route: string;
-  samples: number;
-  prod_p50: number;
-  prod_p95: number;
-  prod_p99: number;
-  shadow_p50: number;
-  shadow_p95: number;
-  shadow_p99: number;
-  p95_delta_pct: number;
-  prod_errors: number;
-  shadow_errors: number;
-}
-
-interface VerdictDetail {
-  release_id: number;
-  version: string;
-  git_sha: string;
-  decision: Decision;
-  github_check_conclusion: string;
-  confidence: number;
-  samples: number;
-  match_rate: number;
-  evidence: EvidenceItem[];
-  latency_by_route: RouteLatency[];
-}
-
-interface DiffCluster {
-  signature: string;
-  route: string;
-  json_path: string;
-  normalized_path: string;
-  kind: string;
-  diff_class: string;
-  severity: string;
-  affected_count: number;
-  sample_prod: unknown;
-  sample_shadow: unknown;
-  ml_label: string;
-  ml_probability: number;
-}
-
-interface TriageFinding {
-  signature: string;
-  explanation: string;
-  likely_cause: string;
-  suggested_severity: string;
-  estimated_cost_usd: number;
-}
-
-interface TriageResponse {
-  release_id: number;
-  version: string;
-  backend: string;
-  spent_usd: number;
-  findings: TriageFinding[];
-  suggested_rules: RuleItem[];
-  report_markdown: string;
-  errors: string[];
-}
-
-interface ComparisonRow {
-  id: number;
-  request_id: string;
-  route: string;
-  method: string;
-  prod_status: number;
-  shadow_status: number | null;
-  prod_latency_ms: number;
-  shadow_latency_ms: number | null;
-  identical: boolean;
-  diff_class: string | null;
-  severity: string | null;
-}
-
-interface MlSummary {
-  model: string;
-  split_strategy: string;
-  train_samples: number;
-  test_samples: number;
-  ml_accuracy: number;
-  rules_baseline_note: string;
-  honest_limit: string;
-  feature_importances: { feature: string; importance: number }[];
-}
-
-interface RuleItem {
-  id: number;
-  route_pattern: string;
-  json_path: string;
-  rule_type: string;
-  reason: string;
-  created_by?: string;
-  approved: boolean;
-  created_at?: string;
-}
-
-const ALL_BUGS = [
-  { id: "field_removed", label: "Field Removed", severity: "High" },
-  { id: "rounding_bug", label: "Price Rounding Bug", severity: "High" },
-  { id: "rare_500", label: "Rare 500 Error", severity: "Critical" },
-  { id: "enum_changed", label: "Enum Changed", severity: "Medium" },
-  { id: "n_plus_one_latency", label: "N+1 Latency Spike", severity: "High" },
-  { id: "timezone_bug", label: "Timezone Shift", severity: "Medium" },
-  { id: "case_sensitive_search", label: "Case-Sensitive Search", severity: "Medium" },
-  { id: "array_order_change", label: "Array Reorder", severity: "Low" },
-  { id: "added_field", label: "Added Optional Field", severity: "Low" },
+const NAV_GROUPS: {
+  heading: string;
+  items: { id: NavSection; label: string; icon: React.ComponentType<{ size?: number; strokeWidth?: number }> }[];
+}[] = [
+  {
+    heading: "Releases",
+    items: [
+      { id: "overview", label: "Overview", icon: LayoutGrid },
+      { id: "history", label: "Verdict history", icon: History },
+      { id: "report", label: "Release report", icon: FileText },
+    ],
+  },
+  {
+    heading: "Diffs",
+    items: [{ id: "diffs", label: "Diff explorer", icon: GitCompare }],
+  },
+  {
+    heading: "Performance",
+    items: [{ id: "latency", label: "Latency", icon: Activity }],
+  },
+  {
+    heading: "Rules",
+    items: [{ id: "rules", label: "Rule manager", icon: ShieldCheck }],
+  },
+  {
+    heading: "Settings",
+    items: [{ id: "settings", label: "Settings", icon: Settings }],
+  },
 ];
 
-function decisionStyle(d?: string) {
-  if (d === "APPROVE") return { color: "var(--green)", bg: "var(--green-bg)" };
-  if (d === "BLOCK") return { color: "var(--red)", bg: "var(--red-bg)" };
-  return { color: "var(--amber)", bg: "var(--amber-bg)" };
-}
+const SECTION_META: Record<NavSection, { breadcrumb: string; title: string }> = {
+  overview: { breadcrumb: "Releases", title: "Release overview" },
+  history: { breadcrumb: "Releases", title: "Verdict history" },
+  report: { breadcrumb: "Releases", title: "Release report" },
+  diffs: { breadcrumb: "Diffs", title: "Diff explorer" },
+  latency: { breadcrumb: "Performance", title: "Latency and performance" },
+  rules: { breadcrumb: "Rules", title: "Rule manager" },
+  settings: { breadcrumb: "Settings", title: "Settings" },
+};
 
-function severityStyle(sev: string) {
-  if (sev === "Critical") return { color: "#fecaca", bg: "rgba(239,68,68,0.22)" };
-  if (sev === "High") return { color: "#fed7aa", bg: "rgba(249,115,22,0.22)" };
-  if (sev === "Medium") return { color: "#fde68a", bg: "rgba(245,158,11,0.18)" };
-  return { color: "#bae6fd", bg: "rgba(56,189,248,0.16)" };
-}
+const BUG_OPTIONS = [
+  { id: "field_removed", label: "Removed field" },
+  { id: "rounding_bug", label: "Price rounding change" },
+  { id: "rare_500", label: "Intermittent 500 error" },
+  { id: "enum_changed", label: "Changed enum value" },
+  { id: "n_plus_one_latency", label: "Latency regression" },
+  { id: "timezone_bug", label: "Timezone offset shift" },
+  { id: "case_sensitive_search", label: "Case-sensitive search" },
+  { id: "array_order_change", label: "Array order change" },
+  { id: "added_field", label: "Added optional field" },
+];
 
-export default function DashboardPage() {
-  const [tab, setTab] = useState<Tab>("overview");
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [proxyStats, setProxyStats] = useState<ProxyStats | null>(null);
-  const [proxyUp, setProxyUp] = useState<boolean | null>(null);
+export default function ShadowProductionApp() {
+  const [section, setSection] = useState<NavSection>("overview");
+  const [timeRange, setTimeRange] = useState<"1h" | "24h" | "7d">("24h");
+  const [scrolled, setScrolled] = useState(false);
+
   const [releases, setReleases] = useState<ReleaseSummary[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [verdict, setVerdict] = useState<VerdictDetail | null>(null);
   const [clusters, setClusters] = useState<DiffCluster[]>([]);
   const [comparisons, setComparisons] = useState<ComparisonRow[]>([]);
-  const [mlSummary, setMlSummary] = useState<MlSummary | null>(null);
-  const [triage, setTriage] = useState<TriageResponse | null>(null);
   const [rules, setRules] = useState<RuleItem[]>([]);
+  const [proxyStats, setProxyStats] = useState<ProxyStats | null>(null);
+  const [triage, setTriage] = useState<TriageResponse | null>(null);
+  const [selectedSig, setSelectedSig] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(true);
-  const [runningDemo, setRunningDemo] = useState(false);
-  const [runningTriage, setRunningTriage] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [runningRelease, setRunningRelease] = useState(false);
+  const [runningSummary, setRunningSummary] = useState(false);
 
-  // Filters & interactive demo state
-  const [sevFilter, setSevFilter] = useState<string>("ALL");
-  const [routeFilter, setRouteFilter] = useState<string>("ALL");
-  const [expandedSig, setExpandedSig] = useState<string | null>(null);
-  const [selectedBugs, setSelectedBugs] = useState<string[]>([
-    "field_removed",
-    "rounding_bug",
-  ]);
-  const [demoVersion, setDemoVersion] = useState("v2-candidate");
-  const [autoTriage, setAutoTriage] = useState(true);
+  // Modals & Palette
+  const [runModalOpen, setRunModalOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
 
-  // Manual override form
-  const [ovActor, setOvActor] = useState("parva");
+  // Run release form
+  const [newVersion, setNewVersion] = useState("v2.5.0");
+  const [selectedBugs, setSelectedBugs] = useState<string[]>(["field_removed", "rounding_bug"]);
+
+  // Manual override form (in Settings)
+  const [ovActor, setOvActor] = useState("Parva");
   const [ovDecision, setOvDecision] = useState<"APPROVE" | "BLOCK" | "NEEDS_REVIEW">("APPROVE");
   const [ovReason, setOvReason] = useState("");
 
-  // New rule form
-  const [ruleRoute, setRuleRoute] = useState("GET /api/products");
-  const [rulePath, setRulePath] = useState("$.items[*].promo_badge");
-  const [ruleType, setRuleType] = useState<"ignore" | "mask" | "tolerance">("ignore");
-  const [ruleReason, setRuleReason] = useState("");
-  const [copied, setCopied] = useState(false);
+  // Toasts
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef(0);
+
+  const pushToast = useCallback((text: string, tone: ToastMessage["tone"] = "neutral") => {
+    toastIdRef.current += 1;
+    const id = toastIdRef.current;
+    setToasts((prev) => [...prev, { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 4);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+        setPaletteQuery("");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const loadReleaseDetails = useCallback(async (id: number) => {
     const [vRes, dRes, cRes] = await Promise.all([
@@ -221,10 +168,13 @@ export default function DashboardPage() {
       fetch(`${GATE_API}/releases/${id}/diffs`),
       fetch(`${GATE_API}/releases/${id}/comparisons`),
     ]);
-    if (vRes.ok) setVerdict((await vRes.json()) as VerdictDetail);
+    if (!vRes.ok) throw new Error("Unable to load verdict details.");
+    setVerdict((await vRes.json()) as VerdictDetail);
     if (dRes.ok) {
       const data = (await dRes.json()) as { clusters: DiffCluster[] };
-      setClusters(data.clusters || []);
+      const list = data.clusters || [];
+      setClusters(list);
+      setSelectedSig((prev) => (prev && list.some((x) => x.signature === prev) ? prev : list[0]?.signature ?? null));
     }
     if (cRes.ok) {
       setComparisons((await cRes.json()) as ComparisonRow[]);
@@ -233,41 +183,36 @@ export default function DashboardPage() {
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
-    setErrorMsg(null);
+    setError(null);
     try {
-      const [hRes, rRes, ruRes, mlRes] = await Promise.all([
-        fetch(`${GATE_API}/health`),
+      const [rRes, ruRes] = await Promise.all([
         fetch(`${GATE_API}/releases`),
         fetch(`${GATE_API}/rules`),
-        fetch(`${GATE_API}/ml/summary`),
       ]);
-      if (hRes.ok) setHealth((await hRes.json()) as HealthInfo);
+      if (!rRes.ok) throw new Error("Release service did not respond.");
+      const list = (await rRes.json()) as ReleaseSummary[];
+      setReleases(list);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
-      if (mlRes.ok) setMlSummary((await mlRes.json()) as MlSummary);
-      if (rRes.ok) {
-        const list = (await rRes.json()) as ReleaseSummary[];
-        setReleases(list);
-        const targetId =
-          selectedId && list.some((x) => x.id === selectedId)
-            ? selectedId
-            : list[0]?.id ?? null;
-        setSelectedId(targetId);
-        if (targetId !== null) {
-          await loadReleaseDetails(targetId);
-        }
+
+      const targetId =
+        selectedId && list.some((x) => x.id === selectedId) ? selectedId : list[0]?.id ?? null;
+      setSelectedId(targetId);
+      if (targetId !== null) {
+        await loadReleaseDetails(targetId);
+      } else {
+        setVerdict(null);
+        setClusters([]);
+        setComparisons([]);
       }
-    } catch (err) {
-      setErrorMsg(
-        `Could not reach Gate API (${GATE_API}). Render free services can take ~30s to wake up. (${String(err)})`
-      );
+    } catch {
+      setError("Could not reach the release service. Check connectivity and retry.");
     }
 
     try {
       const pRes = await fetch(`${PROXY_URL}/proxy-stats`);
-      setProxyUp(pRes.ok);
       if (pRes.ok) setProxyStats((await pRes.json()) as ProxyStats);
     } catch {
-      setProxyUp(false);
+      // Proxy metrics are supplementary; ignore transient failure.
     } finally {
       setLoading(false);
     }
@@ -278,157 +223,193 @@ export default function DashboardPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (selectedId !== null) {
-      setTriage(null);
-      void loadReleaseDetails(selectedId);
+  const handleSelectRelease = async (id: number) => {
+    setSelectedId(id);
+    setTriage(null);
+    try {
+      await loadReleaseDetails(id);
+    } catch {
+      setError("Could not load details for the selected release.");
     }
-  }, [selectedId, loadReleaseDetails]);
-
-  const toggleBug = (id: string) => {
-    setSelectedBugs((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
   };
 
-  const runLiveDemo = async (version: string, bugs: string[]) => {
-    setRunningDemo(true);
-    setErrorMsg(null);
-    setStatusMsg(
-      `Sending live mirrored traffic to prod v1 & shadow v2 (bugs: ${bugs.length ? bugs.join(", ") : "none"})...`
-    );
+  const handleRunRelease = async (version: string, bugs: string[]) => {
+    setRunningRelease(true);
+    setRunModalOpen(false);
+    setError(null);
     try {
       const res = await fetch(`${GATE_API}/demo/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          version,
+          version: version.trim() || "v2.5.0",
           git_sha: Math.random().toString(16).slice(2, 9),
           seeded_bugs: bugs,
           samples_per_route: 6,
-          run_ai_triage: autoTriage,
+          run_ai_triage: true,
         }),
       });
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
-      }
+      if (!res.ok) throw new Error("Release run failed.");
       const data = (await res.json()) as {
         release_id: number;
         version: string;
-        verdict: { decision: Decision };
+        verdict: { decision: string };
         triage: TriageResponse | null;
       };
       setSelectedId(data.release_id);
-      if (data.triage) setTriage(data.triage);
-      setStatusMsg(
-        `Completed ${data.version} → Verdict: ${data.verdict.decision}`
-      );
+      setTriage(data.triage);
       await refreshAll();
       await loadReleaseDetails(data.release_id);
-      setTab("overview");
-    } catch (err) {
-      setErrorMsg(`Live demo run failed: ${String(err)}`);
+      setSection("overview");
+      pushToast(
+        `${data.version} evaluated: ${formatDecision(data.verdict.decision)}`,
+        data.verdict.decision === "APPROVE"
+          ? "approve"
+          : data.verdict.decision === "BLOCK"
+            ? "block"
+            : "neutral"
+      );
+    } catch {
+      setError("Release comparison could not complete. Retry in a moment.");
+      pushToast("Release comparison failed", "block");
     } finally {
-      setRunningDemo(false);
+      setRunningRelease(false);
     }
   };
 
-  const runTriageNow = async () => {
+  const handleGenerateSummary = async () => {
     if (selectedId === null) return;
-    setRunningTriage(true);
-    setErrorMsg(null);
+    setRunningSummary(true);
     try {
-      const res = await fetch(`${GATE_API}/releases/${selectedId}/triage`, {
-        method: "POST",
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const res = await fetch(`${GATE_API}/releases/${selectedId}/triage`, { method: "POST" });
+      if (!res.ok) throw new Error("Summary generation failed.");
       const data = (await res.json()) as TriageResponse;
       setTriage(data);
       const ruRes = await fetch(`${GATE_API}/rules`);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
-      setStatusMsg(`AI triage complete via ${data.backend} ($${data.spent_usd.toFixed(4)})`);
-    } catch (err) {
-      setErrorMsg(`AI triage failed: ${String(err)}`);
+      pushToast("Summary generated", "neutral");
+    } catch {
+      pushToast("Could not generate summary", "block");
     } finally {
-      setRunningTriage(false);
+      setRunningSummary(false);
     }
   };
 
-  const submitOverride = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (selectedId === null || ovReason.trim().length < 5) return;
-    try {
-      const res = await fetch(`${GATE_API}/releases/${selectedId}/override`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          actor: ovActor.trim() || "engineer",
-          decision: ovDecision,
-          reason: ovReason.trim(),
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setOvReason("");
-      setStatusMsg(`Manual override applied: ${ovDecision}`);
-      await refreshAll();
-      await loadReleaseDetails(selectedId);
-    } catch (err) {
-      setErrorMsg(`Override failed: ${String(err)}`);
-    }
-  };
-
-  const submitRule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const res = await fetch(`${GATE_API}/rules`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          route_pattern: ruleRoute,
-          json_path: rulePath,
-          rule_type: ruleType,
-          reason: ruleReason || "Added via dashboard",
-          created_by: "engineer",
-          approved: true,
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setRuleReason("");
+  const handleApproveRule = async (id: number) => {
+    const res = await fetch(`${GATE_API}/rules/${id}/approve`, { method: "POST" });
+    if (res.ok) {
       const ruRes = await fetch(`${GATE_API}/rules`);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
-      setStatusMsg("Normalization rule saved.");
-    } catch (err) {
-      setErrorMsg(`Save rule failed: ${String(err)}`);
+      pushToast("Rule approved", "approve");
     }
   };
 
-  const approveRule = async (id: number) => {
-    await fetch(`${GATE_API}/rules/${id}/approve`, { method: "POST" });
-    const ruRes = await fetch(`${GATE_API}/rules`);
-    if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+  const handleDeleteRule = async (id: number) => {
+    const res = await fetch(`${GATE_API}/rules/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      const ruRes = await fetch(`${GATE_API}/rules`);
+      if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+      pushToast("Rule removed", "neutral");
+    }
   };
 
-  const deleteRule = async (id: number) => {
-    await fetch(`${GATE_API}/rules/${id}`, { method: "DELETE" });
-    const ruRes = await fetch(`${GATE_API}/rules`);
-    if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+  const handleCreateRule = async (payload: {
+    route_pattern: string;
+    json_path: string;
+    rule_type: "ignore" | "mask" | "tolerance";
+    reason: string;
+  }) => {
+    const res = await fetch(`${GATE_API}/rules`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, created_by: "Parva", approved: true }),
+    });
+    if (res.ok) {
+      const ruRes = await fetch(`${GATE_API}/rules`);
+      if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+      pushToast("Rule created", "approve");
+    }
   };
 
-  const routesList = useMemo(
-    () => Array.from(new Set(clusters.map((c) => c.route))),
-    [clusters]
-  );
+  const handleUpdateRule = async (
+    oldId: number,
+    payload: {
+      route_pattern: string;
+      json_path: string;
+      rule_type: "ignore" | "mask" | "tolerance";
+      reason: string;
+      approved: boolean;
+    }
+  ) => {
+    await fetch(`${GATE_API}/rules/${oldId}`, { method: "DELETE" });
+    const res = await fetch(`${GATE_API}/rules`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, created_by: "Parva" }),
+    });
+    if (res.ok) {
+      const ruRes = await fetch(`${GATE_API}/rules`);
+      if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
+      pushToast("Rule updated", "neutral");
+    }
+  };
 
-  const filteredClusters = useMemo(
-    () =>
-      clusters.filter(
-        (c) =>
-          (sevFilter === "ALL" || c.severity === sevFilter) &&
-          (routeFilter === "ALL" || c.route === routeFilter)
+  const handleApproveSuggestedFromCluster = async (cluster: DiffCluster) => {
+    await handleCreateRule({
+      route_pattern: cluster.route,
+      json_path: cluster.normalized_path,
+      rule_type: "ignore",
+      reason: `Approved from cluster ${cluster.signature.slice(0, 10)}`,
+    });
+  };
+
+  const handleOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedId === null || ovReason.trim().length < 5) return;
+    const res = await fetch(`${GATE_API}/releases/${selectedId}/override`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor: ovActor.trim() || "Parva",
+        decision: ovDecision,
+        reason: ovReason.trim(),
+      }),
+    });
+    if (res.ok) {
+      setOvReason("");
+      await refreshAll();
+      await loadReleaseDetails(selectedId);
+      pushToast(`Verdict set to ${formatDecision(ovDecision)}`, "neutral");
+    } else {
+      pushToast("Could not apply override", "block");
+    }
+  };
+
+  const handleExportReport = () => {
+    if (!verdict) return;
+    const lines = [
+      `# Release report: ${verdict.version}`,
+      `Commit: ${verdict.git_sha}`,
+      `Verdict: ${formatDecision(verdict.decision)}`,
+      `Confidence: ${Math.round(verdict.confidence * 100)}%`,
+      `Samples: ${verdict.samples}`,
+      `Match rate: ${(verdict.match_rate * 100).toFixed(1)}%`,
+      "",
+      "## Evidence",
+      ...verdict.evidence.map(
+        (ev) => `- ${ev.type.replaceAll("_", " ")} (${ev.route || "all"}): ${ev.detail || ev.reason || ""}`
       ),
-    [clusters, sevFilter, routeFilter]
-  );
+    ];
+    const text = triage?.report_markdown || lines.join("\n");
+    const blob = new Blob([text], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `release-report-${verdict.version}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast("Report exported", "neutral");
+  };
 
   const triageMap = useMemo(() => {
     const m = new Map<string, TriageFinding>();
@@ -438,855 +419,461 @@ export default function DashboardPage() {
     return m;
   }, [triage]);
 
-  const vStyle = decisionStyle(verdict?.decision);
+  const activeRelease = releases.find((r) => r.id === selectedId) ?? null;
+  const meta = SECTION_META[section];
+
+  const paletteResults = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    const relHits = releases
+      .filter((r) => !q || r.version.toLowerCase().includes(q) || r.git_sha.toLowerCase().includes(q))
+      .slice(0, 5)
+      .map((r) => ({
+        key: `rel-${r.id}`,
+        group: "Release",
+        label: `${r.version}`,
+        meta: r.git_sha.slice(0, 7),
+        onSelect: () => {
+          void handleSelectRelease(r.id);
+          setSection("overview");
+          setPaletteOpen(false);
+        },
+      }));
+    const clHits = clusters
+      .filter(
+        (c) =>
+          !q ||
+          c.route.toLowerCase().includes(q) ||
+          c.normalized_path.toLowerCase().includes(q) ||
+          c.signature.toLowerCase().includes(q)
+      )
+      .slice(0, 5)
+      .map((c) => ({
+        key: `cl-${c.signature}`,
+        group: "Cluster",
+        label: `${c.normalized_path}`,
+        meta: c.route,
+        onSelect: () => {
+          setSelectedSig(c.signature);
+          setSection("diffs");
+          setPaletteOpen(false);
+        },
+      }));
+    return [...relHits, ...clHits];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paletteQuery, releases, clusters]);
 
   return (
-    <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
-      {/* Header */}
-      <header
-        style={{
-          borderBottom: "1px solid var(--border)",
-          background: "rgba(15, 23, 42, 0.85)",
-          backdropFilter: "blur(8px)",
-          position: "sticky",
-          top: 0,
-          zIndex: 20,
-        }}
-      >
-        <div
-          style={{
-            maxWidth: 1220,
-            margin: "0 auto",
-            padding: "0.9rem 1.25rem",
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "0.75rem",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-            <div
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: 9,
-                background: "linear-gradient(135deg, #4f46e5, #0ea5e9)",
-                display: "grid",
-                placeItems: "center",
-                fontWeight: 800,
-                fontSize: "0.95rem",
-              }}
-            >
-              SP
-            </div>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: "1.05rem", lineHeight: 1.2 }}>
-                Shadow Production
-              </div>
-              <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
-                Release-Assurance &amp; Traffic Mirroring Platform
-              </div>
-            </div>
-          </div>
+    <div className="sp-shell">
+      {/* Fixed Left Sidebar (232px -> 56px rail below 1100px) */}
+      <aside className="sp-sidebar" aria-label="Primary navigation">
+        <div className="sp-sidebar-brand">
+          <span className="sp-sidebar-brand-full">Shadow Production</span>
+          <span className="sp-sidebar-brand-rail">SP</span>
+        </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.45rem" }}>
-            <span className="sp-pill">
-              <span
-                className="sp-dot"
-                style={{
-                  background: health?.database_connected ? "var(--green)" : "var(--amber)",
-                }}
-              />
-              Supabase DB
-            </span>
-            <span className="sp-pill">
-              <span
-                className="sp-dot"
-                style={{ background: proxyUp ? "var(--green)" : proxyUp === false ? "var(--red)" : "var(--amber)" }}
-              />
-              Mirror Proxy
-            </span>
-            <span className="sp-pill">
-              <span
-                className="sp-dot"
-                style={{ background: health?.gemini_configured ? "var(--indigo)" : "var(--amber)" }}
-              />
-              {health?.gemini_configured ? health.gemini_model : "AI Fallback"}
-            </span>
-            <button className="sp-btn" onClick={() => void refreshAll()} disabled={loading}>
-              {loading ? "Syncing..." : "Refresh"}
-            </button>
+        <nav className="sp-sidebar-nav">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.heading}>
+              <div className="overline sp-nav-group-label">{group.heading}</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = section === item.id;
+                  const btn = (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="sp-nav-item"
+                      data-active={active ? "true" : "false"}
+                      aria-current={active ? "page" : undefined}
+                      aria-label={item.label}
+                      onClick={() => setSection(item.id)}
+                    >
+                      <Icon size={16} strokeWidth={1.5} />
+                      <span className="sp-nav-label">{item.label}</span>
+                    </button>
+                  );
+                  return (
+                    <div key={item.id}>
+                      <Tooltip label={item.label}>{btn}</Tooltip>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="sp-sidebar-footer">
+          <span className="sp-avatar" aria-hidden="true">P</span>
+          <div className="sp-user-meta" style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 13, lineHeight: "18px", fontWeight: 500, color: "var(--text-primary)" }}>
+              Parva
+            </div>
+            <div style={{ fontSize: 12, lineHeight: "16px", color: "var(--text-tertiary)" }}>
+              Release manager
+            </div>
           </div>
         </div>
-      </header>
+      </aside>
 
-      <main style={{ maxWidth: 1220, margin: "0 auto", padding: "1.25rem" }}>
-        {/* Alerts */}
-        {errorMsg && (
-          <div
-            style={{
-              background: "var(--red-bg)",
-              border: "1px solid rgba(239,68,68,0.4)",
-              color: "#fecaca",
-              padding: "0.75rem 1rem",
-              borderRadius: 10,
-              marginBottom: "1rem",
-              fontSize: "0.85rem",
-            }}
-          >
-            {errorMsg}
-          </div>
-        )}
-        {statusMsg && (
-          <div
-            style={{
-              background: "var(--indigo-bg)",
-              border: "1px solid rgba(99,102,241,0.4)",
-              color: "#c7d2fe",
-              padding: "0.65rem 1rem",
-              borderRadius: 10,
-              marginBottom: "1rem",
-              fontSize: "0.85rem",
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            <span>{statusMsg}</span>
-            <button
-              className="sp-btn"
-              style={{ padding: "0.2rem 0.5rem", fontSize: "0.75rem" }}
-              onClick={() => setStatusMsg(null)}
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* Live Interactive Demo Runner */}
-        <section className="sp-card" style={{ marginBottom: "1.25rem" }}>
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: "0.75rem",
-              marginBottom: "0.85rem",
-            }}
-          >
-            <div>
-              <h2 style={{ margin: 0, fontSize: "1rem" }}>
-                Live Shadow Release Runner
-              </h2>
-              <p style={{ margin: "0.2rem 0 0", fontSize: "0.8rem", color: "var(--muted)" }}>
-                Dispatches real HTTP traffic to live <code>demo-v1</code> &amp; <code>demo-v2</code>, runs the Diff Engine, Statistical Verdict Engine, ML Classifier, PELT, and Gemini AI Triage.
-              </p>
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
-              <button
-                className="sp-btn"
-                disabled={runningDemo}
-                style={{ borderColor: "rgba(34,197,94,0.45)", color: "#86efac" }}
-                onClick={() => void runLiveDemo("v2-good", [])}
-              >
-                Ship v2-good (APPROVE)
-              </button>
-              <button
-                className="sp-btn"
-                disabled={runningDemo}
-                style={{ borderColor: "rgba(239,68,68,0.45)", color: "#fca5a5" }}
-                onClick={() => void runLiveDemo("v2-bad-money", ["field_removed", "rounding_bug"])}
-              >
-                Ship v2-bad: Schema + Rounding
-              </button>
-              <button
-                className="sp-btn"
-                disabled={runningDemo}
-                style={{ borderColor: "rgba(239,68,68,0.45)", color: "#fca5a5" }}
-                onClick={() => void runLiveDemo("v2-bad-perf", ["rare_500", "n_plus_one_latency"])}
-              >
-                Ship v2-bad: 500 + Latency
-              </button>
-            </div>
+      {/* Content Area */}
+      <div className="sp-main">
+        <header className="sp-topbar" data-scrolled={scrolled ? "true" : "false"}>
+          <div className="sp-topbar-left">
+            <span className="sp-breadcrumb">{meta.breadcrumb} /</span>
+            <h1 className="sp-page-title">{meta.title}</h1>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", marginBottom: "0.85rem" }}>
-            {ALL_BUGS.map((bug) => {
-              const active = selectedBugs.includes(bug.id);
-              return (
-                <button
-                  key={bug.id}
-                  onClick={() => toggleBug(bug.id)}
-                  className="sp-btn"
-                  style={{
-                    padding: "0.3rem 0.65rem",
-                    fontSize: "0.75rem",
-                    borderColor: active ? "var(--indigo)" : "var(--border)",
-                    background: active ? "var(--indigo-bg)" : "var(--bg)",
-                    color: active ? "#e0e7ff" : "var(--muted)",
-                  }}
-                >
-                  {active ? "✓ " : ""}{bug.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.75rem" }}>
-            <input
-              className="sp-input"
-              style={{ maxWidth: 200 }}
-              value={demoVersion}
-              onChange={(e) => setDemoVersion(e.target.value)}
-              placeholder="Release tag"
-            />
-            <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8rem", color: "var(--muted)" }}>
-              <input
-                type="checkbox"
-                checked={autoTriage}
-                onChange={(e) => setAutoTriage(e.target.checked)}
-              />
-              Run Gemini AI Triage automatically
-            </label>
-            <button
-              className="sp-btn sp-btn-primary"
-              disabled={runningDemo}
-              onClick={() => void runLiveDemo(demoVersion.trim() || "v2-custom", selectedBugs)}
-            >
-              {runningDemo ? "Running live shadow test..." : "Run Live Shadow Test"}
-            </button>
-          </div>
-        </section>
-
-        {/* Release Picker + Tabs */}
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "0.75rem",
-            marginBottom: "1rem",
-          }}
-        >
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
-            {(
-              [
-                ["overview", "Overview"],
-                ["diffs", `Diff Explorer (${clusters.length})`],
-                ["requests", `Requests (${comparisons.length})`],
-                ["latency", "Latency & ML"],
-                ["rules", `Rules & Override (${rules.length})`],
-                ["report", "Release Report"],
-              ] as [Tab, string][]
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                className="sp-btn"
-                onClick={() => setTab(key)}
-                style={{
-                  borderColor: tab === key ? "var(--indigo)" : "var(--border)",
-                  background: tab === key ? "var(--indigo-bg)" : "var(--panel)",
-                  color: tab === key ? "#fff" : "var(--muted)",
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-            <span style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Release:</span>
+          <div className="sp-topbar-right">
             <select
-              className="sp-input"
-              style={{ width: 240 }}
+              className="sp-select mono"
+              style={{ width: 210 }}
               value={selectedId ?? ""}
-              onChange={(e) => setSelectedId(e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => {
+                if (e.target.value) void handleSelectRelease(Number(e.target.value));
+              }}
+              aria-label="Select release"
             >
-              {releases.length === 0 && <option value="">No releases yet — run a demo above</option>}
+              {releases.length === 0 && <option value="">No releases</option>}
               {releases.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.version} ({r.decision}) · {(r.match_rate * 100).toFixed(1)}%
+                  {r.git_sha.slice(0, 7)} · {r.version}
                 </option>
               ))}
             </select>
+
+            <Tabs
+              ariaLabel="Time range"
+              value={timeRange}
+              onChange={setTimeRange}
+              items={[
+                { value: "1h", label: "1h" },
+                { value: "24h", label: "24h" },
+                { value: "7d", label: "7d" },
+              ]}
+            />
+
+            <Button
+              variant="primary"
+              disabled={runningRelease}
+              onClick={() => setRunModalOpen(true)}
+            >
+              {runningRelease ? "Running..." : "Run release"}
+            </Button>
           </div>
-        </div>
+        </header>
 
-        {/* OVERVIEW TAB */}
-        {tab === "overview" && (
-          <div style={{ display: "grid", gap: "1rem" }}>
-            {/* KPIs */}
-            <div className="sp-grid-4">
-              <div className="sp-card" style={{ borderColor: vStyle.color + "55", background: vStyle.bg }}>
-                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.35rem" }}>
-                  Verdict
+        <main className="sp-content">
+          {error && <ErrorState message={error} onRetry={() => void refreshAll()} />}
+
+          {section === "overview" && (
+            <OverviewScreen
+              loading={loading}
+              release={activeRelease}
+              verdict={verdict}
+              clusters={clusters}
+              comparisons={comparisons}
+              proxyStats={proxyStats}
+              onOpenReport={() => setSection("report")}
+              onOpenDiffs={() => setSection("diffs")}
+              onSelectCluster={(sig) => {
+                setSelectedSig(sig);
+                setSection("diffs");
+              }}
+              onRunRelease={() => setRunModalOpen(true)}
+            />
+          )}
+
+          {section === "diffs" && (
+            <DiffExplorerScreen
+              clusters={clusters}
+              comparisons={comparisons}
+              selectedSig={selectedSig}
+              onSelectSig={setSelectedSig}
+              triageFindings={triageMap}
+              runningSummary={runningSummary}
+              onGenerateSummary={() => void handleGenerateSummary()}
+              onApproveSuggestedRule={(c) => void handleApproveSuggestedFromCluster(c)}
+              onDismissSuggestedRule={() => pushToast("Suggestion dismissed", "neutral")}
+              onCopy={(text, label) => {
+                void navigator.clipboard.writeText(text);
+                pushToast(label, "neutral");
+              }}
+            />
+          )}
+
+          {section === "latency" && <LatencyScreen verdict={verdict} />}
+
+          {section === "rules" && (
+            <RulesScreen
+              rules={rules}
+              onApprove={(id) => void handleApproveRule(id)}
+              onDelete={(id) => void handleDeleteRule(id)}
+              onCreate={(p) => void handleCreateRule(p)}
+              onUpdate={(id, p) => void handleUpdateRule(id, p)}
+            />
+          )}
+
+          {section === "history" && (
+            <HistoryScreen
+              releases={releases}
+              onSelectRelease={(id) => {
+                void handleSelectRelease(id);
+                setSection("overview");
+              }}
+              onRunRelease={() => setRunModalOpen(true)}
+            />
+          )}
+
+          {section === "report" && (
+            <ReportScreen
+              verdict={verdict}
+              clusters={clusters}
+              triage={triage}
+              runningSummary={runningSummary}
+              onGenerateSummary={() => void handleGenerateSummary()}
+              onExport={handleExportReport}
+            />
+          )}
+
+          {section === "settings" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 32, maxWidth: 640 }}>
+              <Card style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 16, lineHeight: "24px", fontWeight: 600, letterSpacing: "-0.01em" }}>
+                    Manual verdict override
+                  </h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-secondary)" }}>
+                    Overrides are recorded in the audit log with actor, decision, and reason.
+                  </p>
                 </div>
-                <div style={{ fontSize: "1.65rem", fontWeight: 800, color: vStyle.color }}>
-                  {verdict ? verdict.decision : "NO RUN YET"}
+                <form onSubmit={(e) => void handleOverride(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div>
+                    <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                      Actor
+                    </label>
+                    <input
+                      className="sp-input"
+                      value={ovActor}
+                      onChange={(e) => setOvActor(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                      Decision
+                    </label>
+                    <select
+                      className="sp-select"
+                      value={ovDecision}
+                      onChange={(e) =>
+                        setOvDecision(e.target.value as "APPROVE" | "BLOCK" | "NEEDS_REVIEW")
+                      }
+                    >
+                      <option value="APPROVE">Approve</option>
+                      <option value="BLOCK">Block</option>
+                      <option value="NEEDS_REVIEW">Needs review</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                      Reason
+                    </label>
+                    <textarea
+                      className="sp-textarea"
+                      rows={3}
+                      value={ovReason}
+                      onChange={(e) => setOvReason(e.target.value)}
+                      placeholder="Explain why this release verdict is overridden"
+                    />
+                  </div>
+                  <div>
+                    <Button
+                      variant="primary"
+                      type="submit"
+                      disabled={selectedId === null || ovReason.trim().length < 5}
+                    >
+                      Apply override
+                    </Button>
+                  </div>
+                </form>
+              </Card>
+
+              <Card style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <h2 style={{ margin: 0, fontSize: 16, lineHeight: "24px", fontWeight: 600, letterSpacing: "-0.01em" }}>
+                  Keyboard shortcuts
+                </h2>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "6px 0", borderTop: "1px solid var(--line)" }}>
+                  <span style={{ color: "var(--text-secondary)" }}>Open command palette</span>
+                  <code style={{ fontSize: 12 }}>Ctrl / Cmd + K</code>
                 </div>
-                <div style={{ fontSize: "0.72rem", color: "var(--muted)", marginTop: "0.25rem" }}>
-                  GitHub Check: <code>{verdict?.github_check_conclusion ?? "pending"}</code>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "6px 0", borderTop: "1px solid var(--line)" }}>
+                  <span style={{ color: "var(--text-secondary)" }}>Navigate diff list</span>
+                  <code style={{ fontSize: 12 }}>↑ / ↓ / Enter</code>
                 </div>
-              </div>
-              <div className="sp-card">
-                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.35rem" }}>
-                  Match Rate
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "6px 0", borderTop: "1px solid var(--line)" }}>
+                  <span style={{ color: "var(--text-secondary)" }}>Close modal or drawer</span>
+                  <code style={{ fontSize: 12 }}>Esc</code>
                 </div>
-                <div style={{ fontSize: "1.65rem", fontWeight: 800 }}>
-                  {verdict ? `${(verdict.match_rate * 100).toFixed(2)}%` : "—"}
-                </div>
-                <div style={{ fontSize: "0.72rem", color: "var(--muted)", marginTop: "0.25rem" }}>
-                  Normalized response equality
-                </div>
-              </div>
-              <div className="sp-card">
-                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.35rem" }}>
-                  Confidence
-                </div>
-                <div style={{ fontSize: "1.65rem", fontWeight: 800 }}>
-                  {verdict ? `${(verdict.confidence * 100).toFixed(0)}%` : "—"}
-                </div>
-                <div style={{ fontSize: "0.72rem", color: "var(--muted)", marginTop: "0.25rem" }}>
-                  Deterministic + statistical gate
-                </div>
-              </div>
-              <div className="sp-card">
-                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.35rem" }}>
-                  Samples Compared
-                </div>
-                <div style={{ fontSize: "1.65rem", fontWeight: 800 }}>
-                  {verdict ? verdict.samples : 0}
-                </div>
-                <div style={{ fontSize: "0.72rem", color: "var(--muted)", marginTop: "0.25rem" }}>
-                  Proxy mirrored: {proxyStats?.mirrored_requests ?? 0}
-                </div>
-              </div>
+              </Card>
             </div>
+          )}
+        </main>
+      </div>
 
-            {/* Architecture Flow */}
-            <div className="sp-card">
-              <div style={{ fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.75rem" }}>
-                System Pipeline Status
-              </div>
-              <div className="sp-pipe">
-                <div className="sp-pipe-node">
-                  <strong>Mirror Proxy</strong>
-                  <span>{proxyUp ? `${proxyStats?.total_requests ?? 0} reqs` : "checking"}</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>→</span>
-                <div className="sp-pipe-node">
-                  <strong>Prod v1</strong>
-                  <span>baseline</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>|</span>
-                <div className="sp-pipe-node">
-                  <strong>Upstash Redis</strong>
-                  <span>capture stream</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>→</span>
-                <div className="sp-pipe-node">
-                  <strong>Shadow v2</strong>
-                  <span>X-Shadow-Request</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>→</span>
-                <div className="sp-pipe-node">
-                  <strong>Diff Engine</strong>
-                  <span>{clusters.length} clusters</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>→</span>
-                <div className="sp-pipe-node">
-                  <strong>Supabase DB</strong>
-                  <span>{health?.database_connected ? "connected" : "offline"}</span>
-                </div>
-                <span style={{ color: "var(--dim)" }}>→</span>
-                <div className="sp-pipe-node" style={{ borderColor: "var(--indigo)" }}>
-                  <strong>Verdict + Gemini AI</strong>
-                  <span>{verdict?.decision ?? "ready"}</span>
-                </div>
-              </div>
+      {/* Run Release Modal (--shadow-3) */}
+      <Modal
+        open={runModalOpen}
+        title="Run release comparison"
+        onClose={() => setRunModalOpen(false)}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <p style={{ margin: 0, fontSize: 13, lineHeight: "20px", color: "var(--text-secondary)" }}>
+            Send sampled requests to production and candidate versions, compute response diffs, and record a verdict.
+          </p>
+
+          <div>
+            <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+              Version
+            </label>
+            <input
+              className="sp-input mono"
+              value={newVersion}
+              onChange={(e) => setNewVersion(e.target.value)}
+            />
+          </div>
+
+          <div>
+            <div className="overline" style={{ marginBottom: 8 }}>
+              Candidate behavior variations
             </div>
-
-            {/* Evidence */}
-            <div className="sp-card">
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginBottom: "0.75rem",
-                }}
-              >
-                <div style={{ fontSize: "0.9rem", fontWeight: 600 }}>
-                  Verdict Evidence &amp; Statistical Signals
-                </div>
-                {verdict && clusters.length > 0 && (
-                  <button
-                    className="sp-btn sp-btn-primary"
-                    disabled={runningTriage}
-                    onClick={() => {
-                      setTab("diffs");
-                      void runTriageNow();
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              {BUG_OPTIONS.map((opt) => {
+                const checked = selectedBugs.includes(opt.id);
+                return (
+                  <label
+                    key={opt.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 13,
+                      color: "var(--text-secondary)",
+                      cursor: "pointer",
+                      padding: "4px 6px",
+                      borderRadius: "var(--r-sm)",
+                      background: checked ? "var(--bg-subtle)" : "transparent",
                     }}
                   >
-                    {runningTriage ? "Running Gemini..." : "Explain with Gemini AI"}
-                  </button>
-                )}
-              </div>
-              {!verdict || verdict.evidence.length === 0 ? (
-                <div style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
-                  {verdict
-                    ? "No regressions or statistical anomalies detected. Candidate matches baseline v1."
-                    : "Click any preset in the Live Shadow Release Runner above to test real traffic against demo-v1 and demo-v2."}
-                </div>
-              ) : (
-                <div style={{ display: "grid", gap: "0.6rem" }}>
-                  {verdict.evidence.map((ev, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        background: "var(--bg)",
-                        border: "1px solid var(--border)",
-                        borderRadius: 8,
-                        padding: "0.75rem 1rem",
-                        display: "flex",
-                        flexWrap: "wrap",
-                        justifyContent: "space-between",
-                        gap: "0.5rem",
-                        fontSize: "0.85rem",
-                      }}
-                    >
-                      <div>
-                        <strong style={{ color: ev.source === "ml" ? "#a5b4fc" : "#fca5a5" }}>
-                          [{ev.type}]
-                        </strong>{" "}
-                        {ev.route && <code>{ev.route}</code>} —{" "}
-                        <span>{ev.detail || ev.reason}</span>
-                        {ev.actor && <span style={{ color: "var(--muted)" }}> (by {ev.actor})</span>}
-                      </div>
-                      {ev.affected ? (
-                        <span className="sp-pill">{ev.affected} reqs</span>
-                      ) : ev.source === "ml" ? (
-                        <span className="sp-pill" style={{ borderColor: "var(--indigo)", color: "#c7d2fe" }}>
-                          ML Layer
-                        </span>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* DIFF EXPLORER TAB */}
-        {tab === "diffs" && (
-          <div style={{ display: "grid", gap: "1rem" }}>
-            <div className="sp-card" style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", alignItems: "center", justifyContent: "space-between" }}>
-              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-                <select className="sp-input" style={{ width: 150 }} value={sevFilter} onChange={(e) => setSevFilter(e.target.value)}>
-                  <option value="ALL">All severities</option>
-                  <option value="Critical">Critical</option>
-                  <option value="High">High</option>
-                  <option value="Medium">Medium</option>
-                  <option value="Low">Low</option>
-                </select>
-                <select className="sp-input" style={{ width: 210 }} value={routeFilter} onChange={(e) => setRouteFilter(e.target.value)}>
-                  <option value="ALL">All routes</option>
-                  {routesList.map((r) => (
-                    <option key={r} value={r}>{r}</option>
-                  ))}
-                </select>
-              </div>
-              <button
-                className="sp-btn sp-btn-primary"
-                disabled={runningTriage || selectedId === null || clusters.length === 0}
-                onClick={() => void runTriageNow()}
-              >
-                {runningTriage ? "Running Gemini AI Triage..." : "Run Gemini AI Triage"}
-              </button>
-            </div>
-
-            {filteredClusters.length === 0 ? (
-              <div className="sp-card" style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
-                No diff clusters for the current release/filter.
-              </div>
-            ) : (
-              filteredClusters.map((c) => {
-                const st = severityStyle(c.severity);
-                const ai = triageMap.get(c.signature);
-                const open = expandedSig === c.signature;
-                return (
-                  <div key={c.signature} className="sp-card">
-                    <div
-                      onClick={() => setExpandedSig(open ? null : c.signature)}
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "0.5rem",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <div>
-                        <span
-                          className="sp-pill"
-                          style={{ background: st.bg, color: st.color, borderColor: "transparent", marginRight: "0.5rem" }}
-                        >
-                          {c.severity}
-                        </span>
-                        <strong>{c.diff_class}</strong>{" "}
-                        <span className="sp-pill" style={{ fontSize: "0.68rem", padding: "0.12rem 0.45rem", color: c.kind === "removed" ? "#fca5a5" : c.kind === "added" ? "#86efac" : "#fde68a" }}>
-                          {c.kind}
-                        </span>{" "}
-                        · <code>{c.route}</code> ·{" "}
-                        <code style={{ color: "var(--sky)" }}>{c.normalized_path}</code>
-                      </div>
-                      <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
-                        <span className="sp-pill" style={{ borderColor: "var(--indigo)", color: "#c7d2fe" }}>
-                          ML: {c.ml_label} ({(c.ml_probability * 100).toFixed(0)}%)
-                        </span>
-                        <span className="sp-pill">{c.affected_count} affected</span>
-                        <span className="sp-pill" style={{ color: "var(--dim)" }}>
-                          #{c.signature.slice(0, 8)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {ai && (
-                      <div
-                        style={{
-                          marginTop: "0.8rem",
-                          padding: "0.75rem 1rem",
-                          background: "var(--indigo-bg)",
-                          border: "1px solid rgba(99,102,241,0.35)",
-                          borderRadius: 8,
-                          fontSize: "0.83rem",
-                        }}
-                      >
-                        <div style={{ fontWeight: 600, color: "#c7d2fe", marginBottom: "0.2rem" }}>
-                          AI Triage ({triage?.backend})
-                        </div>
-                        <div>{ai.explanation}</div>
-                        <div style={{ color: "var(--muted)", marginTop: "0.25rem" }}>
-                          <strong>Likely cause:</strong> {ai.likely_cause}
-                        </div>
-                      </div>
-                    )}
-
-                    {open && (
-                      <div className="sp-grid-2" style={{ marginTop: "0.85rem" }}>
-                        <div style={{ background: "var(--bg)", border: "1px solid rgba(34,197,94,0.3)", borderRadius: 8, padding: "0.75rem" }}>
-                          <div style={{ fontSize: "0.72rem", color: "#86efac", marginBottom: "0.4rem", fontWeight: 600 }}>
-                            PRODUCTION v1 (baseline)
-                          </div>
-                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: c.kind === "added" ? "#94a3b8" : "#e2e8f0" }}>
-                            {c.kind === "added" ? "<KEY ABSENT in v1>" : JSON.stringify(c.sample_prod, null, 2)}
-                          </pre>
-                        </div>
-                        <div style={{ background: "var(--bg)", border: "1px solid rgba(239,68,68,0.3)", borderRadius: 8, padding: "0.75rem" }}>
-                          <div style={{ fontSize: "0.72rem", color: "#fca5a5", marginBottom: "0.4rem", fontWeight: 600 }}>
-                            SHADOW v2 (candidate)
-                          </div>
-                          <pre style={{ margin: 0, fontSize: "0.76rem", overflowX: "auto", color: c.kind === "removed" ? "#fca5a5" : "#e2e8f0" }}>
-                            {c.kind === "removed" ? "<KEY REMOVED in v2>" : JSON.stringify(c.sample_shadow, null, 2)}
-                          </pre>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedBugs((prev) =>
+                          prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id]
+                        )
+                      }
+                    />
+                    {opt.label}
+                  </label>
                 );
-              })
-            )}
-          </div>
-        )}
-
-        {/* REQUEST TRACE EXPLORER TAB */}
-        {tab === "requests" && (
-          <div className="sp-card" style={{ overflowX: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
-              <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Per-Request Shadow Comparison Trace</h3>
-              <span className="sp-pill">{comparisons.length} recent requests</span>
-            </div>
-            {comparisons.length === 0 ? (
-              <div style={{ color: "var(--muted)", fontSize: "0.85rem" }}>No requests recorded for this release yet.</div>
-            ) : (
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.8rem" }}>
-                <thead>
-                  <tr style={{ textAlign: "left", color: "var(--muted)", borderBottom: "1px solid var(--border)" }}>
-                    <th style={{ padding: "0.5rem 0.6rem" }}>Request ID</th>
-                    <th style={{ padding: "0.5rem 0.6rem" }}>Route</th>
-                    <th style={{ padding: "0.5rem 0.6rem" }}>Status (v1 → v2)</th>
-                    <th style={{ padding: "0.5rem 0.6rem" }}>Latency (v1 → v2)</th>
-                    <th style={{ padding: "0.5rem 0.6rem" }}>Result</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {comparisons.map((row) => {
-                    const delta = row.shadow_latency_ms !== null ? row.shadow_latency_ms - row.prod_latency_ms : null;
-                    return (
-                      <tr key={row.id} style={{ borderBottom: "1px solid var(--border)" }}>
-                        <td style={{ padding: "0.5rem 0.6rem", color: "var(--dim)" }}>
-                          <code>{row.request_id.slice(0, 22)}</code>
-                        </td>
-                        <td style={{ padding: "0.5rem 0.6rem" }}>
-                          <code>{row.route}</code>
-                        </td>
-                        <td style={{ padding: "0.5rem 0.6rem" }}>
-                          <span style={{ color: row.prod_status === row.shadow_status ? "#86efac" : "#fca5a5" }}>
-                            {row.prod_status} → {row.shadow_status ?? "ERR"}
-                          </span>
-                        </td>
-                        <td style={{ padding: "0.5rem 0.6rem" }}>
-                          {row.prod_latency_ms}ms → {row.shadow_latency_ms ?? "—"}ms{" "}
-                          {delta !== null && (
-                            <span style={{ color: delta > 20 ? "#fca5a5" : "var(--dim)", fontSize: "0.72rem" }}>
-                              ({delta >= 0 ? "+" : ""}{delta.toFixed(0)}ms)
-                            </span>
-                          )}
-                        </td>
-                        <td style={{ padding: "0.5rem 0.6rem" }}>
-                          {row.identical ? (
-                            <span className="sp-pill" style={{ background: "var(--green-bg)", color: "var(--green)", borderColor: "transparent" }}>
-                              MATCH
-                            </span>
-                          ) : (
-                            <span className="sp-pill" style={{ background: "var(--red-bg)", color: "#fca5a5", borderColor: "transparent" }}>
-                              {row.diff_class || "DIFF"} ({row.severity})
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {/* LATENCY & ML TAB */}
-        {tab === "latency" && (
-          <div style={{ display: "grid", gap: "1rem" }}>
-            {mlSummary && (
-              <div className="sp-card">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.75rem" }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: "0.95rem" }}>ML Diff Classifier &amp; Feature Importance</h3>
-                    <div style={{ fontSize: "0.76rem", color: "var(--muted)", marginTop: "0.2rem" }}>
-                      {mlSummary.model} · {mlSummary.split_strategy}
-                    </div>
-                  </div>
-                  <span className="sp-pill" style={{ borderColor: "var(--indigo)", color: "#c7d2fe" }}>
-                    Release-split acc: {(mlSummary.ml_accuracy * 100).toFixed(0)}% ({mlSummary.train_samples} train / {mlSummary.test_samples} held-out)
-                  </span>
-                </div>
-                <div style={{ display: "grid", gap: "0.45rem", marginBottom: "0.75rem" }}>
-                  {mlSummary.feature_importances.slice(0, 6).map((fi) => (
-                    <div key={fi.feature}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.18rem" }}>
-                        <code>{fi.feature}</code>
-                        <span>{(fi.importance * 100).toFixed(1)}%</span>
-                      </div>
-                      <div style={{ height: 7, background: "var(--bg)", borderRadius: 4, overflow: "hidden" }}>
-                        <div style={{ width: `${Math.max(fi.importance * 100, 1.5)}%`, height: "100%", background: "linear-gradient(90deg, #4f46e5, #38bdf8)" }} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                <div style={{ fontSize: "0.74rem", color: "var(--dim)" }}>
-                  <strong>Authority rule:</strong> {mlSummary.rules_baseline_note}<br />
-                  <strong>Honest limit:</strong> {mlSummary.honest_limit}
-                </div>
-              </div>
-            )}
-            {!verdict || verdict.latency_by_route.length === 0 ? (
-              <div className="sp-card" style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
-                No latency data yet — run a live shadow test above.
-              </div>
-            ) : (
-              verdict.latency_by_route.map((rl) => {
-                const maxVal = Math.max(rl.prod_p99, rl.shadow_p99, 1);
-                const bad = rl.p95_delta_pct >= 10;
-                return (
-                  <div key={rl.route} className="sp-card">
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.85rem", flexWrap: "wrap", gap: "0.5rem" }}>
-                      <div>
-                        <code style={{ fontSize: "0.95rem", fontWeight: 700 }}>{rl.route}</code>
-                        <span style={{ color: "var(--muted)", fontSize: "0.78rem", marginLeft: "0.6rem" }}>
-                          {rl.samples} samples · Errors: v1={rl.prod_errors}, v2={rl.shadow_errors}
-                        </span>
-                      </div>
-                      <span
-                        className="sp-pill"
-                        style={{
-                          color: bad ? "#fca5a5" : "#86efac",
-                          background: bad ? "var(--red-bg)" : "var(--green-bg)",
-                          borderColor: "transparent",
-                        }}
-                      >
-                        p95 {rl.p95_delta_pct >= 0 ? "+" : ""}{rl.p95_delta_pct}%
-                      </span>
-                    </div>
-
-                    {(
-                      [
-                        ["p50", rl.prod_p50, rl.shadow_p50],
-                        ["p95", rl.prod_p95, rl.shadow_p95],
-                        ["p99", rl.prod_p99, rl.shadow_p99],
-                      ] as [string, number, number][]
-                    ).map(([label, pv, sv]) => (
-                      <div key={label} style={{ marginBottom: "0.65rem" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.76rem", color: "var(--muted)", marginBottom: "0.2rem" }}>
-                          <span>{label}</span>
-                          <span>v1: {pv} ms · v2: {sv} ms</span>
-                        </div>
-                        <div style={{ display: "grid", gap: "0.2rem" }}>
-                          <div style={{ height: 8, background: "var(--bg)", borderRadius: 4, overflow: "hidden" }}>
-                            <div style={{ width: `${Math.max((pv / maxVal) * 100, 2)}%`, height: "100%", background: "#38bdf8" }} />
-                          </div>
-                          <div style={{ height: 8, background: "var(--bg)", borderRadius: 4, overflow: "hidden" }}>
-                            <div style={{ width: `${Math.max((sv / maxVal) * 100, 2)}%`, height: "100%", background: bad ? "#ef4444" : "#6366f1" }} />
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* RULES & OVERRIDE TAB */}
-        {tab === "rules" && (
-          <div className="sp-grid-2">
-            <div className="sp-card">
-              <h3 style={{ margin: "0 0 0.75rem", fontSize: "0.95rem" }}>Normalization Rules</h3>
-              <form onSubmit={(e) => void submitRule(e)} style={{ display: "grid", gap: "0.55rem", marginBottom: "1rem" }}>
-                <input className="sp-input" value={ruleRoute} onChange={(e) => setRuleRoute(e.target.value)} placeholder="Route pattern" />
-                <input className="sp-input" value={rulePath} onChange={(e) => setRulePath(e.target.value)} placeholder="JSONPath (e.g. $.items[*].promo_badge)" />
-                <select className="sp-input" value={ruleType} onChange={(e) => setRuleType(e.target.value as "ignore" | "mask" | "tolerance")}>
-                  <option value="ignore">ignore</option>
-                  <option value="mask">mask</option>
-                  <option value="tolerance">tolerance</option>
-                </select>
-                <input className="sp-input" value={ruleReason} onChange={(e) => setRuleReason(e.target.value)} placeholder="Reason" />
-                <button className="sp-btn sp-btn-primary" type="submit">Add Rule</button>
-              </form>
-              <div style={{ display: "grid", gap: "0.5rem" }}>
-                {rules.length === 0 ? (
-                  <div style={{ color: "var(--muted)", fontSize: "0.82rem" }}>No rules saved yet.</div>
-                ) : (
-                  rules.map((r) => (
-                    <div key={r.id} style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: "0.65rem 0.8rem", fontSize: "0.8rem" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" }}>
-                        <div>
-                          <code>{r.json_path}</code> <span className="sp-pill">{r.rule_type}</span>
-                          <div style={{ color: "var(--muted)", fontSize: "0.73rem", marginTop: "0.2rem" }}>
-                            {r.route_pattern} · {r.approved ? "Approved" : "Pending human approval"} ({r.created_by})
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", gap: "0.35rem" }}>
-                          {!r.approved && (
-                            <button className="sp-btn" style={{ padding: "0.25rem 0.55rem", fontSize: "0.72rem", color: "#86efac" }} onClick={() => void approveRule(r.id)}>
-                              Approve
-                            </button>
-                          )}
-                          <button className="sp-btn" style={{ padding: "0.25rem 0.55rem", fontSize: "0.72rem", color: "#fca5a5" }} onClick={() => void deleteRule(r.id)}>
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="sp-card">
-              <h3 style={{ margin: "0 0 0.75rem", fontSize: "0.95rem" }}>Audited Manual Override</h3>
-              <p style={{ margin: "0 0 0.8rem", fontSize: "0.8rem", color: "var(--muted)" }}>
-                Overrides are persisted in the Supabase <code>overrides</code> audit table with actor, decision, reason, and timestamp.
-              </p>
-              <form onSubmit={(e) => void submitOverride(e)} style={{ display: "grid", gap: "0.6rem" }}>
-                <input className="sp-input" value={ovActor} onChange={(e) => setOvActor(e.target.value)} placeholder="Your name / actor" />
-                <select className="sp-input" value={ovDecision} onChange={(e) => setOvDecision(e.target.value as "APPROVE" | "BLOCK" | "NEEDS_REVIEW")}>
-                  <option value="APPROVE">APPROVE</option>
-                  <option value="BLOCK">BLOCK</option>
-                  <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
-                </select>
-                <textarea className="sp-input" rows={3} value={ovReason} onChange={(e) => setOvReason(e.target.value)} placeholder="Reason (min 5 characters)..." />
-                <button className="sp-btn sp-btn-primary" disabled={selectedId === null || ovReason.trim().length < 5} type="submit">
-                  Apply Audited Override
-                </button>
-              </form>
+              })}
             </div>
           </div>
-        )}
 
-        {/* REPORT TAB */}
-        {tab === "report" && (
-          <div className="sp-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
-              <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Markdown Release Report (PR Comment)</h3>
-              <div style={{ display: "flex", gap: "0.5rem" }}>
-                <button className="sp-btn" disabled={runningTriage || selectedId === null} onClick={() => void runTriageNow()}>
-                  {runningTriage ? "Generating..." : "Generate with Gemini"}
-                </button>
-                <button
-                  className="sp-btn"
-                  disabled={!triage?.report_markdown}
-                  onClick={() => {
-                    if (triage?.report_markdown) {
-                      const blob = new Blob([triage.report_markdown], { type: "text/markdown" });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = `shadowprod-report-${triage.version}.md`;
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    }
-                  }}
-                >
-                  Download .md
-                </button>
-                <button
-                  className="sp-btn sp-btn-primary"
-                  disabled={!triage?.report_markdown}
-                  onClick={() => {
-                    if (triage?.report_markdown) {
-                      void navigator.clipboard.writeText(triage.report_markdown);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1800);
-                    }
-                  }}
-                >
-                  {copied ? "Copied!" : "Copy Markdown"}
-                </button>
-              </div>
-            </div>
-            <pre
-              style={{
-                background: "var(--bg)",
-                border: "1px solid var(--border)",
-                borderRadius: 8,
-                padding: "1rem",
-                fontSize: "0.82rem",
-                whiteSpace: "pre-wrap",
-                color: "#e2e8f0",
-                minHeight: 160,
-              }}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--line)" }}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelectedBugs([])}
             >
-              {triage?.report_markdown ||
-                "Click 'Generate with Gemini' (or run a Live Shadow Test with AI Triage checked) to produce a Markdown release report."}
-            </pre>
+              Clear all
+            </Button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <Button variant="secondary" onClick={() => setRunModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => void handleRunRelease(newVersion, selectedBugs)}
+              >
+                Run comparison
+              </Button>
+            </div>
           </div>
-        )}
-      </main>
+        </div>
+      </Modal>
+
+      {/* Command Palette (Cmd/Ctrl+K, --shadow-3) */}
+      <Modal
+        open={paletteOpen}
+        title="Search releases and clusters"
+        onClose={() => setPaletteOpen(false)}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ position: "relative" }}>
+            <Search
+              size={16}
+              strokeWidth={1.5}
+              style={{
+                position: "absolute",
+                left: 10,
+                top: 8,
+                color: "var(--text-tertiary)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              autoFocus
+              className="sp-input"
+              style={{ paddingLeft: 32 }}
+              value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)}
+              placeholder="Search by version, SHA, route, or JSON path"
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", maxHeight: 280, overflowY: "auto" }}>
+            {paletteResults.length === 0 ? (
+              <p style={{ margin: "12px 0", fontSize: 13, color: "var(--text-tertiary)" }}>
+                No matching releases or clusters.
+              </p>
+            ) : (
+              paletteResults.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={item.onSelect}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "8px 10px",
+                    borderRadius: "var(--r-sm)",
+                    fontSize: 13,
+                    textAlign: "left",
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = "var(--bg-subtle)";
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = "transparent";
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Pill color="var(--info)" tint="var(--info-tint)" dot={false}>
+                      {item.group}
+                    </Pill>
+                    <code style={{ fontSize: 12.5 }}>{item.label}</code>
+                  </div>
+                  <code style={{ fontSize: 12, color: "var(--text-tertiary)" }}>{item.meta}</code>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      <ToastHost items={toasts} />
     </div>
   );
 }
