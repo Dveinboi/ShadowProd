@@ -140,6 +140,11 @@ export default function ShadowProductionApp() {
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastIdRef = useRef(0);
+  const releaseCacheRef = useRef<
+    Map<number, { verdict: VerdictDetail; clusters: DiffCluster[]; comparisons: ComparisonRow[] }>
+  >(new Map());
+  const activeReleaseIdRef = useRef<number | null>(null);
+  const triageCacheRef = useRef<Map<number, TriageResponse>>(new Map());
 
   const pushToast = useCallback((text: string, tone: ToastMessage["tone"] = "neutral") => {
     toastIdRef.current += 1;
@@ -168,28 +173,60 @@ export default function ShadowProductionApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const loadReleaseDetails = useCallback(async (id: number) => {
+  const applyCachedRelease = useCallback((id: number): boolean => {
+    const cached = releaseCacheRef.current.get(id);
+    if (!cached) return false;
+    setVerdict(cached.verdict);
+    setClusters(cached.clusters);
+    setComparisons(cached.comparisons);
+    setSelectedSig((prev) =>
+      prev && cached.clusters.some((x) => x.signature === prev)
+        ? prev
+        : cached.clusters[0]?.signature ?? null
+    );
+    setTriage(triageCacheRef.current.get(id) ?? null);
+    return true;
+  }, []);
+
+  const loadReleaseDetails = useCallback(async (id: number, applyToState = true) => {
     const [vRes, dRes, cRes] = await Promise.all([
       fetch(`${GATE_API}/releases/${id}/verdict`),
       fetch(`${GATE_API}/releases/${id}/diffs`),
       fetch(`${GATE_API}/releases/${id}/comparisons`),
     ]);
     if (!vRes.ok) throw new Error("Unable to load verdict details.");
-    setVerdict((await vRes.json()) as VerdictDetail);
-    if (dRes.ok) {
-      const data = (await dRes.json()) as { clusters: DiffCluster[] };
-      const list = data.clusters || [];
-      setClusters(list);
-      setSelectedSig((prev) => (prev && list.some((x) => x.signature === prev) ? prev : list[0]?.signature ?? null));
-    }
-    if (cRes.ok) {
-      setComparisons((await cRes.json()) as ComparisonRow[]);
+    const nextVerdict = (await vRes.json()) as VerdictDetail;
+    const prevCached = releaseCacheRef.current.get(id);
+    const nextClusters = dRes.ok
+      ? ((await dRes.json()) as { clusters: DiffCluster[] }).clusters || []
+      : prevCached?.clusters ?? [];
+    const nextComparisons = cRes.ok
+      ? ((await cRes.json()) as ComparisonRow[])
+      : prevCached?.comparisons ?? [];
+
+    releaseCacheRef.current.set(id, {
+      verdict: nextVerdict,
+      clusters: nextClusters,
+      comparisons: nextComparisons,
+    });
+
+    // Only update UI if user is still viewing this release
+    if (applyToState && (activeReleaseIdRef.current === null || activeReleaseIdRef.current === id)) {
+      setVerdict(nextVerdict);
+      setClusters(nextClusters);
+      setComparisons(nextComparisons);
+      setSelectedSig((prev) =>
+        prev && nextClusters.some((x) => x.signature === prev)
+          ? prev
+          : nextClusters[0]?.signature ?? null
+      );
     }
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
+  const refreshAll = useCallback(async (overrideTargetId?: number | null) => {
     setError(null);
+    const hasExistingData = releases.length > 0 || verdict !== null;
+    if (!hasExistingData) setLoading(true);
     try {
       const [rRes, ruRes] = await Promise.all([
         fetch(`${GATE_API}/releases`),
@@ -200,11 +237,34 @@ export default function ShadowProductionApp() {
       setReleases(list);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
 
+      const candidate =
+        overrideTargetId !== undefined
+          ? overrideTargetId
+          : activeReleaseIdRef.current;
       const targetId =
-        selectedId && list.some((x) => x.id === selectedId) ? selectedId : list[0]?.id ?? null;
+        candidate && list.some((x) => x.id === candidate) ? candidate : list[0]?.id ?? null;
+      activeReleaseIdRef.current = targetId;
       setSelectedId(targetId);
       if (targetId !== null) {
-        await loadReleaseDetails(targetId);
+        applyCachedRelease(targetId);
+        await loadReleaseDetails(targetId, true);
+        try {
+          window.localStorage.setItem(
+            "sp_snapshot_v1",
+            JSON.stringify({
+              releases: list,
+              targetId,
+              detail: releaseCacheRef.current.get(targetId) ?? null,
+            })
+          );
+        } catch {
+          // ignore storage quota / private mode
+        }
+        // Silently prefetch next few releases in background for 0ms switching
+        const others = list.filter((r) => r.id !== targetId && !releaseCacheRef.current.has(r.id)).slice(0, 4);
+        for (const r of others) {
+          void loadReleaseDetails(r.id, false).catch(() => {});
+        }
       } else {
         setVerdict(null);
         setClusters([]);
@@ -212,30 +272,58 @@ export default function ShadowProductionApp() {
       }
     } catch {
       setError("Could not reach the release service. Check connectivity and retry.");
-    }
-
-    try {
-      const pRes = await fetch(`${PROXY_URL}/proxy-stats`);
-      if (pRes.ok) setProxyStats((await pRes.json()) as ProxyStats);
-    } catch {
-      // Proxy metrics are supplementary; ignore transient failure.
     } finally {
       setLoading(false);
     }
-  }, [loadReleaseDetails, selectedId]);
+
+    // Fetch supplementary proxy metrics without blocking main UI loading state
+    void fetch(`${PROXY_URL}/proxy-stats`)
+      .then((pRes) => (pRes.ok ? pRes.json() : null))
+      .then((stats) => {
+        if (stats) setProxyStats(stats as ProxyStats);
+      })
+      .catch(() => {});
+  }, [applyCachedRelease, loadReleaseDetails, releases.length, verdict]);
 
   useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem("sp_snapshot_v1");
+      if (raw) {
+        const snap = JSON.parse(raw) as {
+          releases?: ReleaseSummary[];
+          targetId?: number | null;
+          detail?: { verdict: VerdictDetail; clusters: DiffCluster[]; comparisons: ComparisonRow[] } | null;
+        };
+        if (snap.releases && snap.releases.length > 0) {
+          setReleases(snap.releases);
+        }
+        if (typeof snap.targetId === "number" && snap.detail) {
+          releaseCacheRef.current.set(snap.targetId, snap.detail);
+          activeReleaseIdRef.current = snap.targetId;
+          setSelectedId(snap.targetId);
+          setVerdict(snap.detail.verdict);
+          setClusters(snap.detail.clusters);
+          setComparisons(snap.detail.comparisons);
+          setSelectedSig(snap.detail.clusters[0]?.signature ?? null);
+          setLoading(false);
+        }
+      }
+    } catch {
+      // ignore corrupted snapshot
+    }
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSelectRelease = async (id: number) => {
+    activeReleaseIdRef.current = id;
     setSelectedId(id);
-    setTriage(null);
+    const hadCache = applyCachedRelease(id);
+    if (!hadCache) setTriage(triageCacheRef.current.get(id) ?? null);
     try {
-      await loadReleaseDetails(id);
+      await loadReleaseDetails(id, true);
     } catch {
-      setError("Could not load details for the selected release.");
+      if (!hadCache) setError("Could not load details for the selected release.");
     }
   };
 
@@ -296,10 +384,11 @@ export default function ShadowProductionApp() {
         verdict: { decision: string };
         triage: TriageResponse | null;
       };
+      activeReleaseIdRef.current = data.release_id;
       setSelectedId(data.release_id);
+      if (data.triage) triageCacheRef.current.set(data.release_id, data.triage);
       setTriage(data.triage);
-      await refreshAll();
-      await loadReleaseDetails(data.release_id);
+      await refreshAll(data.release_id);
       setSection("overview");
       pushToast(
         `${data.version} evaluated: ${formatDecision(data.verdict.decision)}`,
@@ -325,6 +414,7 @@ export default function ShadowProductionApp() {
       const res = await fetch(`${GATE_API}/releases/${selectedId}/triage`, { method: "POST" });
       if (!res.ok) throw new Error("Summary generation failed.");
       const data = (await res.json()) as TriageResponse;
+      triageCacheRef.current.set(selectedId, data);
       setTriage(data);
       const ruRes = await fetch(`${GATE_API}/rules`);
       if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
@@ -337,20 +427,28 @@ export default function ShadowProductionApp() {
   };
 
   const handleApproveRule = async (id: number) => {
-    const res = await fetch(`${GATE_API}/rules/${id}/approve`, { method: "POST" });
-    if (res.ok) {
-      const ruRes = await fetch(`${GATE_API}/rules`);
-      if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
-      pushToast("Rule approved", "approve");
+    const prev = rules;
+    setRules((cur) => cur.map((r) => (r.id === id ? { ...r, approved: true } : r)));
+    pushToast("Rule approved", "approve");
+    try {
+      const res = await fetch(`${GATE_API}/rules/${id}/approve`, { method: "POST" });
+      if (!res.ok) throw new Error("approve failed");
+    } catch {
+      setRules(prev);
+      pushToast("Could not approve rule", "block");
     }
   };
 
   const handleDeleteRule = async (id: number) => {
-    const res = await fetch(`${GATE_API}/rules/${id}`, { method: "DELETE" });
-    if (res.ok) {
-      const ruRes = await fetch(`${GATE_API}/rules`);
-      if (ruRes.ok) setRules((await ruRes.json()) as RuleItem[]);
-      pushToast("Rule removed", "neutral");
+    const prev = rules;
+    setRules((cur) => cur.filter((r) => r.id !== id));
+    pushToast("Rule removed", "neutral");
+    try {
+      const res = await fetch(`${GATE_API}/rules/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("delete failed");
+    } catch {
+      setRules(prev);
+      pushToast("Could not remove rule", "block");
     }
   };
 
