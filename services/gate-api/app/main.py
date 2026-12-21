@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import ipaddress
 import json
 import os
+import socket
 import time
 from collections import defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -103,12 +106,78 @@ class CreateRuleRequest(BaseModel):
     approved: bool = True
 
 
+_BLOCKED_HOSTS = {
+    "localhost",
+    "metadata.google.internal",
+    "metadata",
+}
+_MAX_CUSTOM_BODY_BYTES = 262_144  # 256 KiB
+
+
+def _validate_external_url(raw_url: str) -> str:
+    """Validate user-supplied URL and reject private/internal addresses (SSRF guard)."""
+    cleaned = raw_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid URL '{raw_url}'. Must start with http:// or https://.",
+        )
+    hostname = parsed.hostname.lower()
+    if hostname in _BLOCKED_HOSTS or hostname.endswith(".local"):
+        raise HTTPException(status_code=400, detail="Internal or local hosts are not allowed.")
+    try:
+        infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=400, detail=f"Could not resolve host '{hostname}'.") from exc
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Private, loopback, or reserved IP addresses are not allowed.",
+            )
+    return cleaned
+
+
+def _normalize_custom_paths(paths: list[str] | None) -> list[str]:
+    if not paths:
+        return ["/"]
+    cleaned: list[str] = []
+    for raw in paths:
+        p = raw.strip()
+        if not p:
+            continue
+        if not p.startswith("/"):
+            p = f"/{p}"
+        if "://" in p:
+            continue
+        cleaned.append(p)
+        if len(cleaned) >= 5:
+            break
+    return cleaned or ["/"]
+
+
 class DemoRunRequest(BaseModel):
     version: str = Field(default="v2-demo", min_length=1, max_length=64)
     git_sha: str = Field(default="demo001", min_length=4, max_length=64)
     seeded_bugs: list[str] = Field(default_factory=list)
-    samples_per_route: int = Field(default=8, ge=3, le=30)
+    samples_per_route: int = Field(default=8, ge=1, le=30)
     run_ai_triage: bool = True
+    prod_url: str | None = None
+    shadow_url: str | None = None
+    custom_paths: list[str] | None = None
 
 
 def github_check_conclusion(decision: str) -> str:
@@ -693,6 +762,39 @@ async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) 
     )
     norm_cfg.ignore_paths = {r.json_path for r in approved_rules if r.rule_type == "ignore"}
 
+    is_custom = bool(payload.prod_url and payload.shadow_url)
+    if (payload.prod_url and not payload.shadow_url) or (payload.shadow_url and not payload.prod_url):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide both prod_url and shadow_url when comparing custom apps.",
+        )
+
+    if is_custom:
+        prod_base = _validate_external_url(payload.prod_url or "")
+        shadow_base = _validate_external_url(payload.shadow_url or "")
+        paths = _normalize_custom_paths(payload.custom_paths)
+        scenarios: list[tuple[str, str, str, dict[str, Any] | None]] = [
+            ("GET", p, f"GET {p}", None) for p in paths
+        ]
+        samples = min(payload.samples_per_route, 10)
+    else:
+        prod_base = _normalize_url(PROD_URL)
+        shadow_base = _normalize_url(SHADOW_URL)
+        scenarios = [
+            ("GET", "/api/products?limit=3&offset=1", "GET /api/products", None),
+            ("GET", "/api/products/search?q=keyboard", "GET /api/products/search", None),
+            ("GET", "/api/products/search?q=crash", "GET /api/products/search", None),
+            (
+                "POST",
+                "/api/orders",
+                "POST /api/orders",
+                {"customer_email": "demo@example.com", "items": [{"product_id": 1, "quantity": 1}]},
+            ),
+        ]
+        samples = max(payload.samples_per_route, 3)
+
+    bugs_header = ",".join(payload.seeded_bugs) if payload.seeded_bugs else "none"
+
     unique_version = payload.version
     if db.scalar(select(Release).where(Release.version == unique_version)):
         unique_version = f"{payload.version}-{int(time.time()) % 10000}"
@@ -701,22 +803,6 @@ async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) 
     db.add(rel)
     db.commit()
     db.refresh(rel)
-
-    bugs_header = ",".join(payload.seeded_bugs) if payload.seeded_bugs else "none"
-    prod_base = _normalize_url(PROD_URL)
-    shadow_base = _normalize_url(SHADOW_URL)
-
-    scenarios: list[tuple[str, str, str, dict[str, Any] | None]] = [
-        ("GET", "/api/products?limit=3&offset=1", "GET /api/products", None),
-        ("GET", "/api/products/search?q=keyboard", "GET /api/products/search", None),
-        ("GET", "/api/products/search?q=crash", "GET /api/products/search", None),
-        (
-            "POST",
-            "/api/orders",
-            "POST /api/orders",
-            {"customer_email": "demo@example.com", "items": [{"product_id": 1, "quantity": 1}]},
-        ),
-    ]
 
     route_stats: dict[str, Any] = defaultdict(
         lambda: {
@@ -732,30 +818,44 @@ async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) 
     )
     latency_diff_series: list[float] = []
 
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        for i in range(payload.samples_per_route):
+    req_timeout = 10.0 if is_custom else 25.0
+    async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=False) as client:
+        for i in range(samples):
             for method, url_path, route_label, body in scenarios:
-                req_id = f"demo-{rel.id}-{i}-{route_label.replace(' ', '_')}"
+                req_id = f"{'custom' if is_custom else 'demo'}-{rel.id}-{i}-{route_label.replace(' ', '_')}"
 
-                t0 = time.perf_counter()
-                p_resp = await client.request(method, f"{prod_base}{url_path}", json=body)
-                p_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                try:
+                    t0 = time.perf_counter()
+                    p_resp = await client.request(method, f"{prod_base}{url_path}", json=body)
+                    p_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Production URL unreachable ({prod_base}{url_path}): {exc}",
+                    ) from exc
 
                 shadow_headers = {
                     "X-Shadow-Request": "true",
-                    "X-Shadow-Seeded-Bugs": bugs_header,
                     "X-Request-Id": req_id,
                 }
-                t1 = time.perf_counter()
-                s_resp = await client.request(
-                    method, f"{shadow_base}{url_path}", json=body, headers=shadow_headers
-                )
-                s_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+                if not is_custom:
+                    shadow_headers["X-Shadow-Seeded-Bugs"] = bugs_header
+                try:
+                    t1 = time.perf_counter()
+                    s_resp = await client.request(
+                        method, f"{shadow_base}{url_path}", json=body, headers=shadow_headers
+                    )
+                    s_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Candidate URL unreachable ({shadow_base}{url_path}): {exc}",
+                    ) from exc
 
-                p_body = p_resp.text
-                s_body = s_resp.text
+                p_body = p_resp.text[:_MAX_CUSTOM_BODY_BYTES]
+                s_body = s_resp.text[:_MAX_CUSTOM_BODY_BYTES]
                 # Normalize ephemeral order IDs so POST /api/orders matches across DB writes
-                if route_label == "POST /api/orders":
+                if not is_custom and route_label == "POST /api/orders":
                     try:
                         pj = json.loads(p_body)
                         sj = json.loads(s_body)
@@ -847,7 +947,7 @@ async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) 
     verdict_out = verdict_mods["engine"].evaluate_verdict(
         release=rel.version,
         routes=metrics,
-        thresholds=thresholds_cls(min_samples_per_route=min(payload.samples_per_route, 5)),
+        thresholds=thresholds_cls(min_samples_per_route=min(samples, 5)),
     )
 
     # Run PELT change-point check on latency difference series
@@ -882,7 +982,8 @@ async def run_live_demo(payload: DemoRunRequest, db: Session = Depends(get_db)) 
     return {
         "release_id": rel.id,
         "version": rel.version,
-        "seeded_bugs": payload.seeded_bugs,
+        "mode": "custom" if is_custom else "demo",
+        "seeded_bugs": [] if is_custom else payload.seeded_bugs,
         "verdict": {
             "decision": verdict_out.decision.value,
             "confidence": verdict_out.confidence,

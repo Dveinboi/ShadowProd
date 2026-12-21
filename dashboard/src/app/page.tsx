@@ -123,8 +123,14 @@ export default function ShadowProductionApp() {
   const [paletteQuery, setPaletteQuery] = useState("");
 
   // Run release form
+  const [runMode, setRunMode] = useState<"demo" | "custom">("demo");
   const [newVersion, setNewVersion] = useState("v2.5.0");
   const [selectedBugs, setSelectedBugs] = useState<string[]>(["field_removed", "rounding_bug"]);
+  const [customProdUrl, setCustomProdUrl] = useState("");
+  const [customShadowUrl, setCustomShadowUrl] = useState("");
+  const [customPaths, setCustomPaths] = useState("/users/1, /posts/1");
+  const [customSamples, setCustomSamples] = useState(5);
+  const [runFormError, setRunFormError] = useState<string | null>(null);
 
   // Manual override form (in Settings)
   const [ovActor, setOvActor] = useState("Parva");
@@ -234,6 +240,37 @@ export default function ShadowProductionApp() {
   };
 
   const handleRunRelease = async (version: string, bugs: string[]) => {
+    setRunFormError(null);
+    const body: Record<string, unknown> = {
+      version: version.trim() || "v2.5.0",
+      git_sha: Math.random().toString(16).slice(2, 9),
+      run_ai_triage: true,
+    };
+
+    if (runMode === "custom") {
+      const pUrl = customProdUrl.trim();
+      const sUrl = customShadowUrl.trim();
+      if (!pUrl.startsWith("http://") && !pUrl.startsWith("https://")) {
+        setRunFormError("Production URL must start with https:// or http://.");
+        return;
+      }
+      if (!sUrl.startsWith("http://") && !sUrl.startsWith("https://")) {
+        setRunFormError("Candidate URL must start with https:// or http://.");
+        return;
+      }
+      body.prod_url = pUrl;
+      body.shadow_url = sUrl;
+      body.custom_paths = customPaths
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      body.samples_per_route = Math.min(Math.max(customSamples, 1), 10);
+      body.seeded_bugs = [];
+    } else {
+      body.seeded_bugs = bugs;
+      body.samples_per_route = 6;
+    }
+
     setRunningRelease(true);
     setRunModalOpen(false);
     setError(null);
@@ -241,15 +278,18 @@ export default function ShadowProductionApp() {
       const res = await fetch(`${GATE_API}/demo/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          version: version.trim() || "v2.5.0",
-          git_sha: Math.random().toString(16).slice(2, 9),
-          seeded_bugs: bugs,
-          samples_per_route: 6,
-          run_ai_triage: true,
-        }),
+        body: JSON.stringify(body),
       });
-      if (!res.ok) throw new Error("Release run failed.");
+      if (!res.ok) {
+        let detail = "Release comparison could not complete.";
+        try {
+          const errData = (await res.json()) as { detail?: string };
+          if (errData.detail) detail = errData.detail;
+        } catch {
+          // keep default message
+        }
+        throw new Error(detail);
+      }
       const data = (await res.json()) as {
         release_id: number;
         version: string;
@@ -269,8 +309,9 @@ export default function ShadowProductionApp() {
             ? "block"
             : "neutral"
       );
-    } catch {
-      setError("Release comparison could not complete. Retry in a moment.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Release comparison could not complete.";
+      setError(msg);
       pushToast("Release comparison failed", "block");
     } finally {
       setRunningRelease(false);
@@ -732,6 +773,19 @@ export default function ShadowProductionApp() {
             Send sampled requests to production and candidate versions, compute response diffs, and record a verdict.
           </p>
 
+          <Tabs
+            ariaLabel="Comparison target mode"
+            value={runMode}
+            onChange={(next) => {
+              setRunMode(next);
+              setRunFormError(null);
+            }}
+            items={[
+              { value: "demo", label: "Demo store" },
+              { value: "custom", label: "Custom URLs" },
+            ]}
+          />
+
           <div>
             <label className="overline" style={{ display: "block", marginBottom: 6 }}>
               Version
@@ -743,52 +797,125 @@ export default function ShadowProductionApp() {
             />
           </div>
 
-          <div>
-            <div className="overline" style={{ marginBottom: 8 }}>
-              Candidate behavior variations
+          {runMode === "demo" ? (
+            <div>
+              <div className="overline" style={{ marginBottom: 8 }}>
+                Candidate behavior variations
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                {BUG_OPTIONS.map((opt) => {
+                  const checked = selectedBugs.includes(opt.id);
+                  return (
+                    <label
+                      key={opt.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 13,
+                        color: "var(--text-secondary)",
+                        cursor: "pointer",
+                        padding: "4px 6px",
+                        borderRadius: "var(--r-sm)",
+                        background: checked ? "var(--bg-subtle)" : "transparent",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedBugs((prev) =>
+                            prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id]
+                          )
+                        }
+                      />
+                      {opt.label}
+                    </label>
+                  );
+                })}
+              </div>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-              {BUG_OPTIONS.map((opt) => {
-                const checked = selectedBugs.includes(opt.id);
-                return (
-                  <label
-                    key={opt.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: 13,
-                      color: "var(--text-secondary)",
-                      cursor: "pointer",
-                      padding: "4px 6px",
-                      borderRadius: "var(--r-sm)",
-                      background: checked ? "var(--bg-subtle)" : "transparent",
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setSelectedBugs((prev) =>
-                          prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id]
-                        )
-                      }
-                    />
-                    {opt.label}
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                  Production URL (v1)
+                </label>
+                <input
+                  className="sp-input mono"
+                  value={customProdUrl}
+                  onChange={(e) => setCustomProdUrl(e.target.value)}
+                  placeholder="https://api-v1.example.com"
+                />
+              </div>
+              <div>
+                <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                  Candidate URL (v2)
+                </label>
+                <input
+                  className="sp-input mono"
+                  value={customShadowUrl}
+                  onChange={(e) => setCustomShadowUrl(e.target.value)}
+                  placeholder="https://api-v2.example.com"
+                />
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 96px", gap: 12 }}>
+                <div>
+                  <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                    GET paths (comma-separated)
                   </label>
-                );
-              })}
+                  <input
+                    className="sp-input mono"
+                    value={customPaths}
+                    onChange={(e) => setCustomPaths(e.target.value)}
+                    placeholder="/users/1, /posts/1"
+                  />
+                </div>
+                <div>
+                  <label className="overline" style={{ display: "block", marginBottom: 6 }}>
+                    Samples
+                  </label>
+                  <input
+                    className="sp-input tabular"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={customSamples}
+                    onChange={(e) => setCustomSamples(Number(e.target.value) || 1)}
+                  />
+                </div>
+              </div>
+              <p style={{ margin: 0, fontSize: 12, lineHeight: "16px", color: "var(--text-tertiary)" }}>
+                Read-only GET requests only. Up to 5 paths, 10 samples per path. Private and local addresses are blocked.
+              </p>
             </div>
-          </div>
+          )}
+
+          {runFormError && (
+            <p style={{ margin: 0, fontSize: 13, lineHeight: "18px", color: "var(--block)" }}>
+              {runFormError}
+            </p>
+          )}
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--line)" }}>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setSelectedBugs([])}
-            >
-              Clear all
-            </Button>
+            {runMode === "demo" ? (
+              <Button variant="ghost" size="sm" onClick={() => setSelectedBugs([])}>
+                Clear all
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setCustomProdUrl("https://jsonplaceholder.typicode.com");
+                  setCustomShadowUrl("https://jsonplaceholder.typicode.com");
+                  setCustomPaths("/users/1, /todos/1");
+                  setRunFormError(null);
+                }}
+              >
+                Use sample API
+              </Button>
+            )}
             <div style={{ display: "flex", gap: 8 }}>
               <Button variant="secondary" onClick={() => setRunModalOpen(false)}>
                 Cancel
